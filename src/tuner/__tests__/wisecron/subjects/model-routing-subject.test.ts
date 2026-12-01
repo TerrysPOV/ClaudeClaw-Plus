@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ModelRoutingSubject } from "../../../subjects/model-routing-subject.js";
+import { deriveCapabilitiesFromHealthChecks } from "../../../../skills-tuner/core/fitness.js";
 import type { Observation, Patch, Proposal } from "../../../../skills-tuner/core/types.js";
 
 let tmpRoot: string;
@@ -403,15 +404,37 @@ describe("ModelRoutingSubject — healthCheck", () => {
     expect(h.reason).toMatch(/dispatchReader not configured/);
   });
 
-  it("returns producer_found=true match_rate=0 when reader returns no events", async () => {
+  it("returns producer_found=false when the reader is wired but returns no events (blind)", async () => {
+    // Zero events over the whole window means the subject cannot measure
+    // anything: it must not be advertised as available (#619).
     const s = new ModelRoutingSubject({
       modesConfigPath: configPath,
       dispatchReader: () => [],
     });
     const h = await s.healthCheck?.();
-    expect(h.producer_found).toBe(true);
+    expect(h.producer_found).toBe(false);
     expect(h.sample_event_match_rate).toBe(0);
     expect(h.reason).toMatch(/0 events/);
+  });
+
+  it("a blind subject derives an unavailable capability carrying the reason", async () => {
+    const s = new ModelRoutingSubject({
+      modesConfigPath: configPath,
+      dispatchReader: () => [],
+    });
+    const caps = await deriveCapabilitiesFromHealthChecks([s], { model_routing: "mode_dispatch" });
+    expect(caps).toHaveLength(1);
+    expect(caps[0]?.available).toBe(false);
+    expect(caps[0]?.reason).toMatch(/0 events/);
+  });
+
+  it("a subject with events derives an available capability", async () => {
+    const s = new ModelRoutingSubject({
+      modesConfigPath: configPath,
+      dispatchReader: () => [{ type: "mode_dispatched", mode: "code-fix", keyword: "fix" }],
+    });
+    const caps = await deriveCapabilitiesFromHealthChecks([s], { model_routing: "mode_dispatch" });
+    expect(caps[0]?.available).toBe(true);
   });
 
   it("returns match_rate>0 when reader emits dispatch events", async () => {

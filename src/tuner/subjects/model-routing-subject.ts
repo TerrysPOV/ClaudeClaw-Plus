@@ -572,8 +572,11 @@ export class ModelRoutingSubject
       };
     }
     if (events.length === 0) {
+      // Reader wired but quiet for the whole window: the subject is blind and
+      // cannot measure anything, so it must not be advertised as available.
+      // Same rule as mcp_plugin's empty-window probe.
       return {
-        producer_found: true,
+        producer_found: false,
         sample_event_match_rate: 0,
         reason: "dispatchReader returned 0 events in last 7d",
       };
