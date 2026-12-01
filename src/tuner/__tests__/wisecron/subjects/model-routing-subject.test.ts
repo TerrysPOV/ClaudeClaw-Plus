@@ -431,7 +431,7 @@ describe("ModelRoutingSubject — healthCheck", () => {
   it("a subject with events derives an available capability", async () => {
     const s = new ModelRoutingSubject({
       modesConfigPath: configPath,
-      dispatchReader: () => [{ type: "dispatch", mode: "code-fix" }],
+      dispatchReader: () => [{ type: "mode_dispatched", mode: "code-fix", keyword: "fix" }],
     });
     const caps = await deriveCapabilitiesFromHealthChecks([s], { model_routing: "mode_dispatch" });
     expect(caps[0]?.available).toBe(true);
