@@ -722,6 +722,12 @@ export function registerWisecronGateTools(
       // the rollback target and duplicating the revision. If a live revision
       // already exists for this proposal, do NOT re-apply: just reconcile the
       // status and return the existing revision.
+      // Claim before any await: a propose cycle (here or in another process)
+      // must not expire and re-arm this row while the pipeline runs.
+      if (!db.claimForApply(args.id)) {
+        throw new Error(`proposal #${args.id} is no longer pending — refusing to apply`);
+      }
+
       const existingRev = db.getActiveRevisionByProposal(args.id);
       if (existingRev) {
         db.setProposalStatus(args.id, "applied");

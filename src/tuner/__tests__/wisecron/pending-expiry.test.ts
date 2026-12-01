@@ -22,6 +22,7 @@ import {
   TUNER_PENDING_TOOL,
   TUNER_LIST_TOOL,
   TUNER_STATUS_TOOL,
+  TUNER_APPLY_TOOL,
 } from "../../wisecron/gate-mcp.js";
 
 const DAY = 86_400_000;
@@ -49,10 +50,13 @@ function proposal(id: number, subject = "fake"): Proposal {
 /** Persist through the real write path, then age the row's stored created_at. */
 function seedAged(id: number, ageDays: number, status = "pending", subject = "fake"): void {
   db.persistProposal(proposal(id, subject));
+  // Both stamps, as on a real store: an untouched pending row has
+  // updated_at == created_at.
+  const at = new Date(Date.now() - ageDays * DAY).toISOString();
   const raw = new Database(dbPath);
   raw
-    .prepare("UPDATE proposals SET created_at = ?, status = ? WHERE id = ?")
-    .run(new Date(Date.now() - ageDays * DAY).toISOString(), status, String(id));
+    .prepare("UPDATE proposals SET created_at = ?, updated_at = ?, status = ? WHERE id = ?")
+    .run(at, at, status, String(id));
   raw.close();
 }
 
@@ -152,6 +156,22 @@ describe("WisecronStateDB.expireStalePending", () => {
     expect(statusOf(1)).toBe("pending");
   });
 
+  it("a row claimed by an in-flight apply is not expired until the claim window passes", () => {
+    seedAged(1, 200);
+    expect(db.claimForApply("1")).toBe(true);
+    expect(db.expireStalePending(30)).toEqual([]);
+    expect(statusOf(1)).toBe("pending");
+    // An apply that crashed without a revision does not hold the row for ever.
+    const later = new Date(Date.now() + 2 * 3_600_000);
+    expect(db.expireStalePending(30, later).map((e) => e.id)).toEqual(["1"]);
+  });
+
+  it("claimForApply refuses a row that is not pending", () => {
+    seedAged(1, 1, "refused");
+    expect(db.claimForApply("1")).toBe(false);
+    expect(db.claimForApply("404")).toBe(false);
+  });
+
   it("'expired' is a known status", () => {
     expect(isKnownProposalStatus("expired")).toBe(true);
   });
@@ -232,6 +252,28 @@ describe("gate tools — expiry is wired into the cycle and the boot", () => {
     }
     expect(statusOf(1)).toBe("expired");
     expect(warns.some((w) => w.includes("proposal_expired") && w.includes("1"))).toBe(true);
+  });
+
+  it("a propose cycle running while an apply awaits the pipeline cannot expire that proposal", async () => {
+    seedAged(1, 200);
+    const bundle = makeBundle(0); // no expiry at registration: the row is still pending
+    let expiredDuringApply: unknown[] = ["not run"];
+    (bundle as unknown as { pipeline: unknown }).pipeline = {
+      apply: async () => {
+        // What a concurrent cycle (this or another process) would do mid-apply.
+        expiredDuringApply = db.expireStalePending(30);
+        return { revision: { id: 1 }, observation_window_armed: true };
+      },
+      revert: async () => {},
+    };
+    (bundle as unknown as { recorder: unknown }).recorder = {
+      snapshotBaseline: async () => {},
+      runMaturation: async () => [],
+    };
+    registerWisecronGateTools(bridge, bundle);
+    await bridge.invokeTool(TUNER_APPLY_TOOL, { id: "1" });
+    expect(expiredDuringApply).toEqual([]);
+    expect(statusOf(1)).toBe("applied");
   });
 
   it("pending_ttl_days: 0 keeps today's behaviour (nothing expires, no audit)", async () => {

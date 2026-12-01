@@ -58,6 +58,9 @@ export class ProposalRejectedError extends Error {
   }
 }
 
+/** How long an apply's claim keeps a pending row out of age-based expiry. */
+export const APPLY_CLAIM_MS = 3_600_000;
+
 /** Persisted proposal lifecycle status — what this binary WRITES. */
 export type ProposalStatus = "pending" | "applied" | "refused" | "expired";
 
@@ -592,6 +595,11 @@ export class WisecronStateDB {
    * A pending row with a live revision is skipped: that is an apply that
    * crashed between writing the revision and flipping the status, and
    * `tuner__apply` recovers it only while it is still `pending`.
+   *
+   * A row an apply has claimed (`claimForApply`, which stamps `updated_at`)
+   * is skipped for `APPLY_CLAIM_MS`: an apply awaiting its pipeline — in this
+   * process or another one on the same store — must not see its proposal
+   * expired and re-armed under it. A crashed apply releases it after that.
    */
   expireStalePending(
     ttlDays: number,
@@ -602,18 +610,35 @@ export class WisecronStateDB {
     const rows = this.db
       .prepare(`
       UPDATE proposals SET status = 'expired', updated_at = ?
-      WHERE status = 'pending' AND created_at < ?
+      WHERE status = 'pending' AND created_at < ? AND updated_at < ?
         AND id NOT IN (
           SELECT proposal_id FROM rollback_history WHERE rolled_back_at IS NULL
         )
       RETURNING id, subject, created_at
     `)
-      .all(now.toISOString(), cutoff) as Array<{ id: string; subject: string; created_at: string }>;
+      .all(
+        now.toISOString(),
+        cutoff,
+        new Date(now.getTime() - APPLY_CLAIM_MS).toISOString(),
+      ) as Array<{ id: string; subject: string; created_at: string }>;
     return rows.map((r) => ({
       id: r.id,
       subject: r.subject,
       age_days: Math.floor((now.getTime() - new Date(r.created_at).getTime()) / 86_400_000),
     }));
+  }
+
+  /**
+   * Durable claim taken by `tuner__apply` before it awaits the pipeline:
+   * stamps `updated_at` on a still-pending row so `expireStalePending` leaves
+   * it alone (any process sharing the store). False when the row is not pending.
+   */
+  claimForApply(id: string): boolean {
+    return (
+      this.db
+        .prepare("UPDATE proposals SET updated_at = ? WHERE id = ? AND status = 'pending'")
+        .run(new Date().toISOString(), id).changes === 1
+    );
   }
 
   setProposalStatus(id: string, status: ProposalStatus): void {
