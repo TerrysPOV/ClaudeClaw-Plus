@@ -79,8 +79,9 @@ function realResolvePath(p: string): string {
 
 /**
  * Deterministic proposal id from a research provenance signature. Re-injecting
- * the same finding yields the same id, so `persistProposal` (ON CONFLICT DO
- * NOTHING) dedups it — the anti-noise discipline the scout's allow-list wants.
+ * the same finding yields the same id, so `persistProposal` (ON CONFLICT, no
+ * change unless the row expired) dedups it — the anti-noise discipline the
+ * scout's allow-list wants. An `expired` row is re-armed to pending instead.
  * 6 bytes → ≤2^48, well inside Number.MAX_SAFE_INTEGER and SQLite INTEGER.
  */
 function researchProposalId(subject: string, signature: string): number {
@@ -240,6 +241,7 @@ interface StatusResult {
   pending: number;
   applied: number;
   refused: number;
+  expired: number;
   total: number;
   unknown_status?: Record<string, number>;
   /** ROWS whose status is outside the union and whose status name is not
@@ -477,7 +479,7 @@ export function registerWisecronGateTools(
             const signed = { ...unsigned, signature: computeProposalSignature(unsigned, secret) };
             try {
               // Counts INSERTS, not calls. `persistProposal` is idempotent by
-              // design (`ON CONFLICT DO NOTHING`), so a cron re-running an
+              // design (`ON CONFLICT` leaves the row alone unless it expired), so a cron re-running an
               // overlapping window presents the same proposals again — and
               // counting presentations would report a stream of proposals
               // while writing nothing, which is the same summary-that-lies
@@ -691,7 +693,7 @@ export function registerWisecronGateTools(
       if (!stored) throw new Error(`proposal #${args.id} not found`);
       if (stored.status !== "pending") {
         throw new Error(
-          `proposal #${args.id} is '${stored.status}', not pending — refusing to re-apply`,
+          `proposal #${args.id} is '${stored.status}', not pending — refusing to apply`,
         );
       }
       const altId = args.alt ?? stored.proposal.alternatives[0]?.id;
@@ -837,7 +839,7 @@ export function registerWisecronGateTools(
       "and, when present, 'unknown_status' (rows whose status column is outside the " +
       "lifecycle union), 'unknown_status_other' (rows in such a status whose name is not " +
       "listed individually) and 'unreadable' (rows whose stored JSON could not be parsed). " +
-      "pending + applied + refused + unknown_status values + unknown_status_other + " +
+      "pending + applied + refused + expired + unknown_status values + unknown_status_other + " +
       "unreadable always equals 'total'. 'unknown_status_names_omitted' is a count of " +
       "status NAMES left out of 'unknown_status' and is NOT part of that sum — the rows " +
       "behind them are already counted in 'unknown_status_other'.",

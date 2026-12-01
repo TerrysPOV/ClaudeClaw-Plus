@@ -180,7 +180,7 @@ export const WisecronSettingsSchema = z.object({
        * on the next propose cycle (and once at registration). `0` = never
        * expire, today's behaviour before #620.
        */
-      pending_ttl_days: z.number().int().min(0).default(30),
+      pending_ttl_days: z.number().int().min(0).max(3650).default(30),
     })
     // Spelled out: a bare `.default({})` skips the inner defaults on zod 4.
     .default({ pending_ttl_days: 30 }),

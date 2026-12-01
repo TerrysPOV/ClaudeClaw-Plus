@@ -105,6 +105,9 @@ describe("settings — wisecron.proposals.pending_ttl_days", () => {
         .pending_ttl_days,
     ).toBe(0);
     expect(() => WisecronSettingsSchema.parse({ proposals: { pending_ttl_days: -1 } })).toThrow();
+    expect(() =>
+      WisecronSettingsSchema.parse({ proposals: { pending_ttl_days: 100_000 } }),
+    ).toThrow();
   });
 });
 
