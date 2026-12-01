@@ -58,8 +58,11 @@ export class ProposalRejectedError extends Error {
   }
 }
 
+/** How long an apply's claim keeps a pending row out of age-based expiry. */
+export const APPLY_CLAIM_MS = 3_600_000;
+
 /** Persisted proposal lifecycle status — what this binary WRITES. */
-export type ProposalStatus = "pending" | "applied" | "refused";
+export type ProposalStatus = "pending" | "applied" | "refused" | "expired";
 
 /**
  * Whether a stored status column value is one this binary understands.
@@ -70,7 +73,9 @@ export type ProposalStatus = "pending" | "applied" | "refused";
  * union narrows through this guard instead of asserting.
  */
 export function isKnownProposalStatus(status: string): status is ProposalStatus {
-  return status === "pending" || status === "applied" || status === "refused";
+  return (
+    status === "pending" || status === "applied" || status === "refused" || status === "expired"
+  );
 }
 
 interface ProposalRow {
@@ -209,7 +214,7 @@ CREATE TABLE IF NOT EXISTS outcomes (
 -- Proposal queue. The wisecron ProposalEngine returns proposals but does not
 -- persist them; this table is the durable approve-then-apply file the CLI/notifier
 -- drive. Signed Proposal JSON is stored verbatim so apply-time signature
--- verification round-trips. status: pending → applied | refused.
+-- verification round-trips. status: pending → applied | refused | expired.
 CREATE TABLE IF NOT EXISTS proposals (
   id            TEXT PRIMARY KEY,
   subject       TEXT NOT NULL,
@@ -415,8 +420,10 @@ export class WisecronStateDB {
 
   /**
    * Persist a signed proposal as `pending`. Idempotent on re-run: an existing
-   * row (any status) is left untouched, so re-running a cron cycle never
-   * resurrects an applied/refused proposal or clobbers its status.
+   * row is left untouched, so re-running a cron cycle never resurrects an
+   * applied/refused proposal or clobbers its status. The one exception is an
+   * `expired` row: expiry is not a verdict, so a signal still present is
+   * proposed again (back to `pending`, with a fresh created_at).
    *
    * Returns whether a row was actually INSERTED. That distinction is the
    * whole point of the idempotence: a caller counting "proposals produced"
@@ -444,7 +451,12 @@ export class WisecronStateDB {
       .prepare(`
       INSERT INTO proposals(id, subject, status, proposal_json, created_at, updated_at)
       VALUES (?, ?, 'pending', ?, ?, ?)
-      ON CONFLICT(id) DO NOTHING
+      ON CONFLICT(id) DO UPDATE SET
+        status = 'pending',
+        proposal_json = excluded.proposal_json,
+        created_at = excluded.created_at,
+        updated_at = excluded.updated_at
+      WHERE proposals.status = 'expired'
     `)
       // `parsed.data`, not the caller's object. The emit schema coerces
       // (`created_at: z.coerce.date()`), so a non-TypeScript caller can pass a
@@ -573,6 +585,60 @@ export class WisecronStateDB {
           `but its stored JSON no longer rehydrates — ${why}`,
       );
     }
+  }
+
+  /**
+   * Close every `pending` proposal whose row is older than `ttlDays` as
+   * `expired`, in one statement, and return what was closed (for the audit
+   * chain). `ttlDays <= 0` expires nothing. Ages are whole days.
+   *
+   * A pending row with a live revision is skipped: that is an apply that
+   * crashed between writing the revision and flipping the status, and
+   * `tuner__apply` recovers it only while it is still `pending`.
+   *
+   * A row an apply has claimed (`claimForApply`, which stamps `updated_at`)
+   * is skipped for `APPLY_CLAIM_MS`: an apply awaiting its pipeline — in this
+   * process or another one on the same store — must not see its proposal
+   * expired and re-armed under it. A crashed apply releases it after that.
+   */
+  expireStalePending(
+    ttlDays: number,
+    now: Date = new Date(),
+  ): Array<{ id: string; subject: string; age_days: number }> {
+    if (!(ttlDays > 0)) return [];
+    const cutoff = new Date(now.getTime() - ttlDays * 86_400_000).toISOString();
+    const rows = this.db
+      .prepare(`
+      UPDATE proposals SET status = 'expired', updated_at = ?
+      WHERE status = 'pending' AND created_at < ? AND updated_at < ?
+        AND id NOT IN (
+          SELECT proposal_id FROM rollback_history WHERE rolled_back_at IS NULL
+        )
+      RETURNING id, subject, created_at
+    `)
+      .all(
+        now.toISOString(),
+        cutoff,
+        new Date(now.getTime() - APPLY_CLAIM_MS).toISOString(),
+      ) as Array<{ id: string; subject: string; created_at: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      subject: r.subject,
+      age_days: Math.floor((now.getTime() - new Date(r.created_at).getTime()) / 86_400_000),
+    }));
+  }
+
+  /**
+   * Durable claim taken by `tuner__apply` before it awaits the pipeline:
+   * stamps `updated_at` on a still-pending row so `expireStalePending` leaves
+   * it alone (any process sharing the store). False when the row is not pending.
+   */
+  claimForApply(id: string): boolean {
+    return (
+      this.db
+        .prepare("UPDATE proposals SET updated_at = ? WHERE id = ? AND status = 'pending'")
+        .run(new Date().toISOString(), id).changes === 1
+    );
   }
 
   setProposalStatus(id: string, status: ProposalStatus): void {

@@ -14,7 +14,7 @@
  * FQN prefix `tuner__` (mirrors `telemetry__`):
  *   tuner__propose  — run detect+propose for each enabled subject, persist (pending)
  *   tuner__pending  — list pending proposals
- *   tuner__list     — list proposals by status (pending|applied|refused)
+ *   tuner__list     — list proposals by status (pending|applied|refused|expired)
  *   tuner__apply    — apply a pending proposal (+ fitness baseline snapshot)
  *   tuner__refuse   — mark a pending proposal refused (no apply)
  *   tuner__mature   — run the maturation pass (verdicts + defensive auto-revert)
@@ -79,8 +79,9 @@ function realResolvePath(p: string): string {
 
 /**
  * Deterministic proposal id from a research provenance signature. Re-injecting
- * the same finding yields the same id, so `persistProposal` (ON CONFLICT DO
- * NOTHING) dedups it — the anti-noise discipline the scout's allow-list wants.
+ * the same finding yields the same id, so `persistProposal` (ON CONFLICT, no
+ * change unless the row expired) dedups it — the anti-noise discipline the
+ * scout's allow-list wants. An `expired` row is re-armed to pending instead.
  * 6 bytes → ≤2^48, well inside Number.MAX_SAFE_INTEGER and SQLite INTEGER.
  */
 function researchProposalId(subject: string, signature: string): number {
@@ -137,7 +138,7 @@ const ExternalArgs = z.object({
 
 const ListArgs = z.object({
   status: z
-    .enum(["pending", "applied", "refused"])
+    .enum(["pending", "applied", "refused", "expired"])
     .optional()
     .describe("filter by lifecycle status (default: all)"),
 });
@@ -188,6 +189,8 @@ interface ProposeResult {
   rejected?: Array<{ subject: string; id: number; error: string }>;
   /** How many refusals beyond the reported ones were dropped from the list. */
   rejected_truncated?: number;
+  /** Pending proposals closed by age at the start of this cycle. Absent when zero. */
+  expired?: number;
 }
 
 interface ProposeExternalResult {
@@ -238,6 +241,7 @@ interface StatusResult {
   pending: number;
   applied: number;
   refused: number;
+  expired: number;
   total: number;
   unknown_status?: Record<string, number>;
   /** ROWS whose status is outside the union and whose status name is not
@@ -406,6 +410,43 @@ export function registerWisecronGateTools(
   // already seen it.
   const degradedSeen: Record<string, string> = {};
 
+  // Pending proposals expire by age (#620): once here, at registration (boot),
+  // and again at the start of every propose cycle. One audit record per row.
+  const ttlDays = bundle.settings?.proposals?.pending_ttl_days ?? 30;
+  // Isolated: expiry is housekeeping. A locked or full store must not take
+  // the whole gate surface down at boot, nor abort a propose cycle — it is
+  // reported and the next cycle tries again.
+  const expireStale = (): number => {
+    let expired: ReturnType<WisecronBundle["db"]["expireStalePending"]>;
+    try {
+      expired = db.expireStalePending(ttlDays);
+    } catch (err) {
+      console.warn(
+        `[wisecron] pending-proposal expiry failed: ${String((err as Error)?.message ?? err).slice(0, 200)}`,
+      );
+      return 0;
+    }
+    // The status change is already committed; an audit sink that fails must
+    // not abort the caller. Name what was not recorded so it is not lost silently.
+    for (const e of expired) {
+      try {
+        audit?.append({
+          event: "proposal_expired",
+          subject: e.subject,
+          proposal_id: e.id,
+          detail: { source, id: e.id, subject: e.subject, age_days: e.age_days, ttl_days: ttlDays },
+        });
+      } catch (err) {
+        console.warn(
+          `[wisecron] proposal_expired audit not recorded for #${e.id} (${e.subject}, ` +
+            `${e.age_days}d): ${String((err as Error)?.message ?? err).slice(0, 200)}`,
+        );
+      }
+    }
+    return expired.length;
+  };
+  expireStale();
+
   // Re-register cleanly so a served process can rebuild the surface.
   bridge.unregisterPlugin(GATE_PLUGIN_ID);
 
@@ -417,6 +458,7 @@ export function registerWisecronGateTools(
     schema: ProposeArgs,
     handler: async (args: z.infer<typeof ProposeArgs>): Promise<ProposeResult> => {
       const since = new Date(Date.now() - args.sinceHours * 3600_000);
+      const expiredCount = expireStale();
       const names = args.subject ? [args.subject] : registry.allSubjects().map((s) => s.name);
       const secret = loadSecret();
       const subjects: ProposeResult["subjects"] = [];
@@ -446,7 +488,7 @@ export function registerWisecronGateTools(
             const signed = { ...unsigned, signature: computeProposalSignature(unsigned, secret) };
             try {
               // Counts INSERTS, not calls. `persistProposal` is idempotent by
-              // design (`ON CONFLICT DO NOTHING`), so a cron re-running an
+              // design (`ON CONFLICT` leaves the row alone unless it expired), so a cron re-running an
               // overlapping window presents the same proposals again — and
               // counting presentations would report a stream of proposals
               // while writing nothing, which is the same summary-that-lies
@@ -516,6 +558,7 @@ export function registerWisecronGateTools(
         },
       });
       const out: ProposeResult = { window_hours: args.sinceHours, total_proposed: total, subjects };
+      if (expiredCount > 0) out.expired = expiredCount;
       if (rejectedTotal > 0) {
         out.rejected = rejected;
         // A looping subject is exactly what the emit guard exists to catch;
@@ -559,13 +602,15 @@ export function registerWisecronGateTools(
       const id = researchProposalId(args.subject, sig);
       // Existence only: dedup does not need the row's contents, and a row the
       // read schema cannot parse must not turn a re-injection into a hard error.
-      const deduped = db.hasProposal(String(id));
+      //
+      // Decided by the write itself rather than by a prior existence check: an
+      // `expired` row is re-armed to `pending` by `persistProposal`, so it is
+      // a fresh proposal, not a dedup.
       // But "already recorded" and "already usable" are not the same claim. If
       // the existing row no longer rehydrates, a bare `deduped: true` tells the
       // caller its finding is queued for review when in fact the row cannot be
       // listed, applied, or refused — and the deterministic id means every
       // future re-injection dedups against the same unusable bytes. Say so.
-      const existingUnreadable = deduped && !db.isProposalReadable(String(id));
       const unsigned: UnsignedProposal = {
         id,
         cluster_id: sig,
@@ -577,7 +622,8 @@ export function registerWisecronGateTools(
         created_at: new Date(),
       };
       const signed = { ...unsigned, signature: computeProposalSignature(unsigned, loadSecret()) };
-      db.persistProposal(signed);
+      const deduped = !db.persistProposal(signed);
+      const existingUnreadable = deduped && !db.isProposalReadable(String(id));
       audit?.append({
         event: "gate_propose",
         detail: {
@@ -626,7 +672,7 @@ export function registerWisecronGateTools(
   bridge.registerPluginTool(GATE_PLUGIN_ID, {
     name: "list",
     description:
-      "List proposals, optionally filtered by status (pending|applied|refused). Rows " +
+      "List proposals, optionally filtered by status (pending|applied|refused|expired). Rows " +
       "that fail to parse are reported under 'unreadable' instead of failing the listing.",
     schema: ListArgs,
     handler: (args: z.infer<typeof ListArgs>): ListResult => {
@@ -656,7 +702,7 @@ export function registerWisecronGateTools(
       if (!stored) throw new Error(`proposal #${args.id} not found`);
       if (stored.status !== "pending") {
         throw new Error(
-          `proposal #${args.id} is '${stored.status}', not pending — refusing to re-apply`,
+          `proposal #${args.id} is '${stored.status}', not pending — refusing to apply`,
         );
       }
       const altId = args.alt ?? stored.proposal.alternatives[0]?.id;
@@ -676,6 +722,12 @@ export function registerWisecronGateTools(
       // the rollback target and duplicating the revision. If a live revision
       // already exists for this proposal, do NOT re-apply: just reconcile the
       // status and return the existing revision.
+      // Claim before any await: a propose cycle (here or in another process)
+      // must not expire and re-arm this row while the pipeline runs.
+      if (!db.claimForApply(args.id)) {
+        throw new Error(`proposal #${args.id} is no longer pending — refusing to apply`);
+      }
+
       const existingRev = db.getActiveRevisionByProposal(args.id);
       if (existingRev) {
         db.setProposalStatus(args.id, "applied");
@@ -802,7 +854,7 @@ export function registerWisecronGateTools(
       "and, when present, 'unknown_status' (rows whose status column is outside the " +
       "lifecycle union), 'unknown_status_other' (rows in such a status whose name is not " +
       "listed individually) and 'unreadable' (rows whose stored JSON could not be parsed). " +
-      "pending + applied + refused + unknown_status values + unknown_status_other + " +
+      "pending + applied + refused + expired + unknown_status values + unknown_status_other + " +
       "unreadable always equals 'total'. 'unknown_status_names_omitted' is a count of " +
       "status NAMES left out of 'unknown_status' and is NOT part of that sum — the rows " +
       "behind them are already counted in 'unknown_status_other'.",
@@ -814,7 +866,7 @@ export function registerWisecronGateTools(
       // loud rather than folded into a status bucket.
       const { proposals, unreadable } = db.listProposalsDetailed();
 
-      const counts = { pending: 0, applied: 0, refused: 0 };
+      const counts = { pending: 0, applied: 0, refused: 0, expired: 0 };
       // The status COLUMN is legacy drift's other surface, and it is not
       // covered by the JSON read schema. A production store holds rows in
       // status 'rejected' — a value nothing in this codebase writes any more
