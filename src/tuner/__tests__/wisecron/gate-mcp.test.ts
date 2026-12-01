@@ -323,7 +323,7 @@ describe("tuner__pending / tuner__list / tuner__status", () => {
     db.setProposalStatus("3", "refused");
     registerWisecronGateTools(bridge, makeBundle());
     const counts = (await bridge.invokeTool(TUNER_STATUS_TOOL, {})) as Record<string, number>;
-    expect(counts).toEqual({ pending: 2, applied: 0, refused: 1, total: 3 });
+    expect(counts).toEqual({ pending: 2, applied: 0, refused: 1, expired: 0, total: 3 });
   });
 });
 
@@ -488,7 +488,14 @@ describe("listing surfaces — rows the read path cannot rehydrate", () => {
     registerWisecronGateTools(bridge, makeBundle());
 
     const counts = (await bridge.invokeTool(TUNER_STATUS_TOOL, {})) as Record<string, number>;
-    expect(counts).toEqual({ pending: 1, applied: 0, refused: 2, total: 4, unreadable: 1 });
+    expect(counts).toEqual({
+      pending: 1,
+      applied: 0,
+      refused: 2,
+      expired: 0,
+      total: 4,
+      unreadable: 1,
+    });
   });
 
   it("buckets a status value outside the lifecycle union instead of dropping it", async () => {
@@ -507,6 +514,7 @@ describe("listing surfaces — rows the read path cannot rehydrate", () => {
       pending: 1,
       applied: 0,
       refused: 0,
+      expired: 0,
       total: 3,
       unknown_status: { rejected: 2 },
     });
@@ -550,7 +558,14 @@ describe("listing surfaces — rows the read path cannot rehydrate", () => {
     registerWisecronGateTools(bridge, makeBundle());
 
     const counts = (await bridge.invokeTool(TUNER_STATUS_TOOL, {})) as Record<string, unknown>;
-    expect(counts).toEqual({ pending: 0, applied: 0, refused: 0, total: 2, unreadable: 2 });
+    expect(counts).toEqual({
+      pending: 0,
+      applied: 0,
+      refused: 0,
+      expired: 0,
+      total: 2,
+      unreadable: 2,
+    });
 
     const listing = (await bridge.invokeTool(TUNER_LIST_TOOL, {})) as {
       count: number;

@@ -42,6 +42,9 @@ export type AuditEvent =
   | "gate_propose"
   | "gate_apply"
   | "gate_refuse"
+  // A pending proposal closed by age (wisecron.proposals.pending_ttl_days).
+  // detail: id, subject, age_days. Not a refusal: the signal may re-propose it.
+  | "proposal_expired"
   | "gate_mature"
   // Store degradation observed while serving a listing: rows whose stored JSON
   // no longer parses, or whose status column holds a value outside the

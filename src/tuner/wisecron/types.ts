@@ -173,6 +173,17 @@ export const WisecronSettingsSchema = z.object({
       }),
     )
     .default({}),
+  proposals: z
+    .object({
+      /**
+       * A `pending` proposal older than this many days is closed as `expired`
+       * on the next propose cycle (and once at registration). `0` = never
+       * expire, today's behaviour before #620.
+       */
+      pending_ttl_days: z.number().int().min(0).default(30),
+    })
+    // Spelled out: a bare `.default({})` skips the inner defaults on zod 4.
+    .default({ pending_ttl_days: 30 }),
   rollback: z
     .object({
       retention_days: z.number().int().min(1).default(90),
