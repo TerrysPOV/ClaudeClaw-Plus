@@ -201,7 +201,7 @@ describe("gate tools — expiry is wired into the cycle and the boot", () => {
     const real = db;
     (bundle as unknown as { db: unknown }).db = Object.assign(Object.create(real), {
       expireStalePending: () => {
-        throw new Error("database is locked");
+        throw null;
       },
     });
     expect(() => registerWisecronGateTools(bridge, bundle)).not.toThrow();
@@ -217,8 +217,9 @@ describe("gate tools — expiry is wired into the cycle and the boot", () => {
     seedAged(1, 31);
     const bundle = makeBundle(30);
     (bundle as unknown as { audit: unknown }).audit = {
+      // Not an Error: a sink may throw anything, the catch must still hold.
       append: () => {
-        throw new Error("ENOSPC");
+        throw "ENOSPC";
       },
     };
     const warns: string[] = [];

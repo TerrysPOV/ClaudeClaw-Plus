@@ -422,7 +422,7 @@ export function registerWisecronGateTools(
       expired = db.expireStalePending(ttlDays);
     } catch (err) {
       console.warn(
-        `[wisecron] pending-proposal expiry failed: ${(err as Error).message.slice(0, 200)}`,
+        `[wisecron] pending-proposal expiry failed: ${String((err as Error)?.message ?? err).slice(0, 200)}`,
       );
       return 0;
     }
@@ -439,7 +439,7 @@ export function registerWisecronGateTools(
       } catch (err) {
         console.warn(
           `[wisecron] proposal_expired audit not recorded for #${e.id} (${e.subject}, ` +
-            `${e.age_days}d): ${(err as Error).message.slice(0, 200)}`,
+            `${e.age_days}d): ${String((err as Error)?.message ?? err).slice(0, 200)}`,
         );
       }
     }
