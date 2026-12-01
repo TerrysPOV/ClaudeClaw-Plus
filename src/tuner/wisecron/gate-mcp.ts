@@ -426,13 +426,22 @@ export function registerWisecronGateTools(
       );
       return 0;
     }
+    // The status change is already committed; an audit sink that fails must
+    // not abort the caller. Name what was not recorded so it is not lost silently.
     for (const e of expired) {
-      audit?.append({
-        event: "proposal_expired",
-        subject: e.subject,
-        proposal_id: e.id,
-        detail: { source, id: e.id, subject: e.subject, age_days: e.age_days, ttl_days: ttlDays },
-      });
+      try {
+        audit?.append({
+          event: "proposal_expired",
+          subject: e.subject,
+          proposal_id: e.id,
+          detail: { source, id: e.id, subject: e.subject, age_days: e.age_days, ttl_days: ttlDays },
+        });
+      } catch (err) {
+        console.warn(
+          `[wisecron] proposal_expired audit not recorded for #${e.id} (${e.subject}, ` +
+            `${e.age_days}d): ${(err as Error).message.slice(0, 200)}`,
+        );
+      }
     }
     return expired.length;
   };

@@ -588,6 +588,10 @@ export class WisecronStateDB {
    * Close every `pending` proposal whose row is older than `ttlDays` as
    * `expired`, in one statement, and return what was closed (for the audit
    * chain). `ttlDays <= 0` expires nothing. Ages are whole days.
+   *
+   * A pending row with a live revision is skipped: that is an apply that
+   * crashed between writing the revision and flipping the status, and
+   * `tuner__apply` recovers it only while it is still `pending`.
    */
   expireStalePending(
     ttlDays: number,
@@ -599,6 +603,9 @@ export class WisecronStateDB {
       .prepare(`
       UPDATE proposals SET status = 'expired', updated_at = ?
       WHERE status = 'pending' AND created_at < ?
+        AND id NOT IN (
+          SELECT proposal_id FROM rollback_history WHERE rolled_back_at IS NULL
+        )
       RETURNING id, subject, created_at
     `)
       .all(now.toISOString(), cutoff) as Array<{ id: string; subject: string; created_at: string }>;

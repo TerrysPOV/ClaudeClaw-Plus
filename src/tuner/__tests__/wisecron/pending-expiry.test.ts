@@ -137,6 +137,21 @@ describe("WisecronStateDB.expireStalePending", () => {
     expect(statusOf(2)).toBe("refused");
   });
 
+  it("never expires a pending row that already has a live revision (apply's recovery path needs it)", () => {
+    seedAged(1, 200);
+    seedAged(2, 200);
+    const raw = new Database(dbPath);
+    const ins = raw.prepare(
+      "INSERT INTO rollback_history(proposal_id, subject, applied_at, forward_patch_json, inverse_patch_json, applied_by, rolled_back_at) VALUES (?,?,?,?,?,?,?)",
+    );
+    ins.run("1", "fake", new Date().toISOString(), "{}", "{}", "mcp", null);
+    // A revision already rolled back does not hold the row.
+    ins.run("2", "fake", new Date().toISOString(), "{}", "{}", "mcp", new Date().toISOString());
+    raw.close();
+    expect(db.expireStalePending(30).map((e) => e.id)).toEqual(["2"]);
+    expect(statusOf(1)).toBe("pending");
+  });
+
   it("'expired' is a known status", () => {
     expect(isKnownProposalStatus("expired")).toBe(true);
   });
@@ -196,6 +211,26 @@ describe("gate tools — expiry is wired into the cycle and the boot", () => {
     };
     expect(res.expired).toBeUndefined();
     expect(res.subjects[0]?.error).toBeUndefined();
+  });
+
+  it("an audit-write failure is reported and does not abort registration or the cycle", async () => {
+    seedAged(1, 31);
+    const bundle = makeBundle(30);
+    (bundle as unknown as { audit: unknown }).audit = {
+      append: () => {
+        throw new Error("ENOSPC");
+      },
+    };
+    const warns: string[] = [];
+    const orig = console.warn;
+    console.warn = (m: string) => warns.push(String(m));
+    try {
+      expect(() => registerWisecronGateTools(bridge, bundle)).not.toThrow();
+    } finally {
+      console.warn = orig;
+    }
+    expect(statusOf(1)).toBe("expired");
+    expect(warns.some((w) => w.includes("proposal_expired") && w.includes("1"))).toBe(true);
   });
 
   it("pending_ttl_days: 0 keeps today's behaviour (nothing expires, no audit)", async () => {
