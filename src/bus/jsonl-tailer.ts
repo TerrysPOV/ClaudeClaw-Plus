@@ -608,7 +608,7 @@ export class JsonlTailer {
 
   private dispatchUser(line: UserLine, raw: string): void {
     const content = line.message?.content;
-    if (typeof content === "string" && (line as { isCompactSummary?: boolean }).isCompactSummary) {
+    if (typeof content === "string" && line.isCompactSummary) {
       // A compaction summary is written as a plain-string user line, but it is
       // not a prompt: nothing answers it. An idle compaction (no turn running)
       // writes it with no terminator after it, so publishing it as `prompt`
@@ -701,7 +701,7 @@ export class JsonlTailer {
    */
   private adoptPromptForAttribution(line: UserLine, text: string): void {
     if (line.isSidechain === true) return;
-    if ((line as { isCompactSummary?: boolean }).isCompactSummary) return;
+    if (line.isCompactSummary) return;
     const meta = Boolean((line as { isMeta?: boolean }).isMeta);
     const channel = /^\s*<channel[\s>]/.test(text);
     if (meta && !channel) {

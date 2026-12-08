@@ -102,6 +102,8 @@ export interface UserLine extends RawEnvelope {
   permissionMode?: string;
   promptId?: string;
   toolUseResult?: unknown;
+  /** The summary a compaction writes as a user line: not a prompt, nothing answers it. */
+  isCompactSummary?: boolean;
 }
 
 export interface AssistantLine extends RawEnvelope {
