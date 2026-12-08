@@ -608,6 +608,16 @@ export class JsonlTailer {
 
   private dispatchUser(line: UserLine, raw: string): void {
     const content = line.message?.content;
+    if (typeof content === "string" && (line as { isCompactSummary?: boolean }).isCompactSummary) {
+      // A compaction summary is written as a plain-string user line, but it is
+      // not a prompt: nothing answers it. An idle compaction (no turn running)
+      // writes it with no terminator after it, so publishing it as `prompt`
+      // opened a turn on the bus that never ended and every later delivery
+      // queued behind it. Surface it under the open `system.*` family instead,
+      // and do not report it as an ingested prompt either.
+      this.publish("system.compact_summary", { text: content, promptId: line.promptId }, line);
+      return;
+    }
     if (typeof content === "string") {
       // Top-level user prompt. This correlates with what Bus MCP
       // pushed in via `notifications/claude/channel` (§5.2).
