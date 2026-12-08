@@ -3158,17 +3158,22 @@ describe("TelegramAdapter — callback authorization on every button kind (#442)
 /** Completes the API with `getFile` (+ `sendChatAction`) so the voice path runs. */
 class VoiceApi extends FakeTelegramApi {
   public readonly getFileCalls: string[] = [];
+  public readonly getFileSignals: Array<AbortSignal | undefined> = [];
   failGetFile: Error | null = null;
 
   async sendChatAction(_p: { chat_id: number; action: "typing" }): Promise<{ ok: boolean }> {
     return { ok: true };
   }
 
-  async getFile(p: { file_id: string }): Promise<{
+  async getFile(
+    p: { file_id: string },
+    signal?: AbortSignal,
+  ): Promise<{
     ok: boolean;
     result?: { file_id: string; file_path?: string; file_size?: number };
   }> {
     this.getFileCalls.push(p.file_id);
+    this.getFileSignals.push(signal);
     if (this.failGetFile) throw this.failGetFile;
     return { ok: true, result: { file_id: p.file_id, file_path: `voice/${p.file_id}.oga` } };
   }
@@ -3267,6 +3272,17 @@ describe("TelegramAdapter — voice messages are transcribed (bus path)", () => 
     // The receipt hashes the text actually sent, so the PTY seam still finds it.
     const rec = receiptStore.findByPromptHash(hashPrompt(sent.text));
     expect(rec).toBeDefined();
+  });
+
+  it("bounds getFile with a deadline signal so a stalled call can't hold the update loop", async () => {
+    adapter = await startVoice();
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.prompts.length > 0);
+
+    expect(voiceApi.getFileSignals).toHaveLength(1);
+    const signal = voiceApi.getFileSignals[0];
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal!.aborted).toBe(false);
   });
 
   it("keeps a caption ahead of the manifest (audio file)", async () => {

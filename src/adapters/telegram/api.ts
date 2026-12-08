@@ -196,8 +196,8 @@ export function createTelegramApi(token: string, options: TelegramApiOptions = {
     async answerCallbackQuery(params) {
       return call("answerCallbackQuery", params as unknown as Record<string, unknown>);
     },
-    async getFile(params) {
-      return call("getFile", params as unknown as Record<string, unknown>);
+    async getFile(params, signal) {
+      return call("getFile", params as unknown as Record<string, unknown>, signal);
     },
   };
 }

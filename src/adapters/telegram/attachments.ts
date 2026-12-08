@@ -20,6 +20,7 @@ import type { AttachmentsConfig } from "../../config";
 import {
   buildAttachmentManifest,
   cleanupAttachments,
+  DEFAULT_FETCH_TIMEOUT_MS,
   processAttachments,
   type InboundAttachment,
   type ProcessedAttachment,
@@ -93,7 +94,12 @@ export async function processTelegramVoice(
   const failed: ProcessedAttachment[] = [];
   for (const src of sources) {
     try {
-      const res = await api.getFile({ file_id: src.file_id });
+      // Bounded like the download itself (the pipeline aborts that after
+      // DEFAULT_FETCH_TIMEOUT_MS): a stalled getFile must not hold the update loop.
+      const res = await api.getFile(
+        { file_id: src.file_id },
+        AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS),
+      );
       const filePath = res.ok ? res.result?.file_path : undefined;
       if (!filePath) throw new Error("getFile returned no file_path");
       const ext = extensionOf(filePath, ".oga");

@@ -1133,7 +1133,6 @@ export class TelegramAdapter {
    * chat A's placeholder. Compose with `chat_id` so each conversation tracks
    * its own outbound message.
    */
-  /** Open an inbound receipt for a Telegram turn and arm its timeout. */
   /**
    * Append the voice/audio manifest (with transcript) to `text`. Returns
    * `text` unchanged when there is nothing to transcribe or the pipeline is
@@ -1184,6 +1183,7 @@ export class TelegramAdapter {
     }
   }
 
+  /** Open an inbound receipt for a Telegram turn and arm its timeout. */
   private openTelegramReceipt(
     agentId: string,
     chatId: number,
