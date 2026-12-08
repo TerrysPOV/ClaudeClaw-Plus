@@ -3150,3 +3150,187 @@ describe("TelegramAdapter — callback authorization on every button kind (#442)
     expect(bus.permissionDecisions[0]?.behavior).toBe("allow");
   });
 });
+
+/* ────────────────────────────────────────────────────────────────────── */
+/* Voice / audio → download + transcript in the prompt text                 */
+/* ────────────────────────────────────────────────────────────────────── */
+
+/** Completes the API with `getFile` (+ `sendChatAction`) so the voice path runs. */
+class VoiceApi extends FakeTelegramApi {
+  public readonly getFileCalls: string[] = [];
+  failGetFile: Error | null = null;
+
+  async sendChatAction(_p: { chat_id: number; action: "typing" }): Promise<{ ok: boolean }> {
+    return { ok: true };
+  }
+
+  async getFile(p: { file_id: string }): Promise<{
+    ok: boolean;
+    result?: { file_id: string; file_path?: string; file_size?: number };
+  }> {
+    this.getFileCalls.push(p.file_id);
+    if (this.failGetFile) throw this.failGetFile;
+    return { ok: true, result: { file_id: p.file_id, file_path: `voice/${p.file_id}.oga` } };
+  }
+}
+
+describe("TelegramAdapter — voice messages are transcribed (bus path)", () => {
+  const TOKEN = "123456:SECRET-bot-token";
+  let attDir: string;
+  let fetched: string[];
+  let transcribed: string[];
+  let logs: string[];
+  let voiceApi: VoiceApi;
+
+  const fakeFetch = (async (input: Parameters<typeof fetch>[0]) => {
+    fetched.push(String(input));
+    return new Response(new Uint8Array([0x4f, 0x67, 0x67, 0x53, 1, 2, 3]), { status: 200 });
+  }) as typeof fetch;
+
+  const capture = {
+    warn: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+    info: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+    error: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+  };
+
+  function cfg(over: Partial<Record<string, unknown>> = {}) {
+    return {
+      enabled: true,
+      maxBytes: 25 * 1024 * 1024,
+      maxInlineTextBytes: 64 * 1024,
+      rootDir: attDir,
+      transcribeVoice: true,
+      maxAttachmentsPerMessage: 10,
+      maxTranscribeBytes: 8 * 1024 * 1024,
+      retentionHours: 0,
+      ...over,
+    } as never;
+  }
+
+  async function startVoice(over: Partial<Record<string, unknown>> = {}) {
+    api = voiceApi;
+    return startAdapter({
+      token: TOKEN,
+      attachments: cfg(over),
+      fetchFn: fakeFetch,
+      transcribe: async (p: string) => {
+        transcribed.push(p);
+        return "Hallo Tele, mach bitte das Licht aus.";
+      },
+      logger: capture,
+    });
+  }
+
+  function voiceUpdate(extra: Record<string, unknown> = {}) {
+    return {
+      message: {
+        message_id: 55,
+        from: { id: 42 },
+        chat: { id: 100, type: "private" },
+        voice: { file_id: "VOICE1", mime_type: "audio/ogg", duration: 3, file_size: 7 },
+        ...extra,
+      },
+    };
+  }
+
+  beforeEach(() => {
+    attDir = mkdtempSync(join(tmpdir(), "cc-tg-voice-"));
+    fetched = [];
+    transcribed = [];
+    logs = [];
+    voiceApi = new VoiceApi();
+  });
+
+  afterEach(() => {
+    rmSync(attDir, { recursive: true, force: true });
+  });
+
+  it("downloads the voice note via getFile and puts the transcript in the prompt", async () => {
+    adapter = await startVoice();
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.prompts.length > 0);
+
+    expect(voiceApi.getFileCalls).toEqual(["VOICE1"]);
+    expect(fetched).toEqual([`https://api.telegram.org/file/bot${TOKEN}/voice/VOICE1.oga`]);
+    expect(transcribed).toHaveLength(1);
+    expect(transcribed[0]!.startsWith(attDir)).toBe(true);
+    expect(transcribed[0]!.endsWith(".oga")).toBe(true);
+    expect(existsSync(transcribed[0]!)).toBe(true);
+
+    const sent = bus.prompts[0]!;
+    expect(sent.text).toContain('Transcript: "Hallo Tele, mach bitte das Licht aus."');
+    expect(sent.text).toContain("[Attachments: 1]");
+    expect(sent.text).not.toContain(TOKEN);
+    // Metadata still carries the file_id as before.
+    const meta = sent.metadata as Record<string, unknown>;
+    expect((meta.attachments as Array<Record<string, unknown>>)[0]?.kind).toBe("voice");
+    // The receipt hashes the text actually sent, so the PTY seam still finds it.
+    const rec = receiptStore.findByPromptHash(hashPrompt(sent.text));
+    expect(rec).toBeDefined();
+  });
+
+  it("keeps a caption ahead of the manifest (audio file)", async () => {
+    adapter = await startVoice();
+    voiceApi.enqueueUpdates([
+      voiceUpdate({
+        voice: undefined,
+        caption: "Bitte zusammenfassen",
+        audio: { file_id: "AUD1", mime_type: "audio/ogg", file_name: "memo.ogg", file_size: 7 },
+      }),
+    ]);
+    await waitFor(() => bus.prompts.length > 0);
+    const text = bus.prompts[0]!.text;
+    expect(text.startsWith("Bitte zusammenfassen\n\n[Attachments: 1]")).toBe(true);
+    expect(text).toContain("memo.ogg");
+    expect(text).toContain("Transcript:");
+  });
+
+  it("respects transcribeVoice:false — saved, not transcribed", async () => {
+    adapter = await startVoice({ transcribeVoice: false });
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.prompts.length > 0);
+    expect(transcribed).toHaveLength(0);
+    expect(bus.prompts[0]!.text).toContain("voice transcription disabled");
+  });
+
+  it("enabled:false leaves the old metadata-only behaviour", async () => {
+    adapter = await startVoice({ enabled: false });
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.prompts.length > 0);
+    expect(voiceApi.getFileCalls).toHaveLength(0);
+    expect(bus.prompts[0]!.text).toBe("");
+  });
+
+  it("never leaks the bot token when getFile or the download fails", async () => {
+    adapter = await startVoice();
+    voiceApi.failGetFile = new Error(`boom at https://api.telegram.org/bot${TOKEN}/getFile`);
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.prompts.length > 0);
+    const text = bus.prompts[0]!.text;
+    expect(text).toContain("download failed");
+    expect(text).not.toContain(TOKEN);
+    expect(logs.length).toBeGreaterThan(0);
+    for (const l of logs) expect(l).not.toContain(TOKEN);
+  });
+
+  it("redacts the token from a failing download (fetch error echoes the URL)", async () => {
+    const failingFetch = (async (input: Parameters<typeof fetch>[0]) => {
+      throw new Error(`Unable to connect: ${String(input)}`);
+    }) as unknown as typeof fetch;
+    api = voiceApi;
+    adapter = await startAdapter({
+      token: TOKEN,
+      attachments: cfg(),
+      fetchFn: failingFetch,
+      transcribe: async () => "x",
+      logger: capture,
+    });
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.prompts.length > 0);
+    const text = bus.prompts[0]!.text;
+    expect(text).toContain("download failed");
+    expect(text).toContain("<token>");
+    expect(text).not.toContain(TOKEN);
+    for (const l of logs) expect(l).not.toContain(TOKEN);
+  });
+});

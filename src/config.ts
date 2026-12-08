@@ -431,6 +431,11 @@ export interface TelegramConfig {
    *  Supported values: tiny, base, small, medium, large-v3, large-v3-turbo (with or without .en suffix).
    *  Ignored when stt.baseUrl is configured. */
   whisperModel?: string;
+  /** Spoken language passed to whisper.cpp as `-l <lang>` (e.g. "de", or "auto"
+   *  to detect). Unset → no `-l`, i.e. whisper.cpp's default ("en"). Needs a
+   *  multilingual model (no `.en` suffix) for anything but English.
+   *  Ignored when stt.baseUrl is configured. */
+  whisperLanguage?: string;
   /** Sprint 5.2b: Bus runtime routing. Ignored under runtime=pty. */
   busRouting?: TelegramBusRouting;
 }
@@ -1148,6 +1153,9 @@ function parseSettings(raw: Record<string, any>, discordUserIds?: string[]): Set
       dmIsolation: raw.telegram?.dmIsolation === "perUser" ? "perUser" : "shared",
       ...(typeof raw.telegram?.whisperModel === "string" && raw.telegram.whisperModel.trim()
         ? { whisperModel: raw.telegram.whisperModel.trim() }
+        : {}),
+      ...(typeof raw.telegram?.whisperLanguage === "string" && raw.telegram.whisperLanguage.trim()
+        ? { whisperLanguage: raw.telegram.whisperLanguage.trim() }
         : {}),
       ...(parseTelegramBusRouting(raw.telegram?.busRouting)
         ? { busRouting: parseTelegramBusRouting(raw.telegram?.busRouting)! }
