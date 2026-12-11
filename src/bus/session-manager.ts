@@ -113,6 +113,12 @@ export interface SessionManagerOptions {
   /** Wait before such a respawn (default 5000 ms). Test seam. */
   unexpectedExitRespawnDelayMs?: number;
   /**
+   * Wait before another attempt when such a respawn FAILED (default 30000 ms), e.g. because the old
+   * process's retirement could not be confirmed yet and its session is quarantined. Every attempt
+   * counts against the respawn budget, so the attempts are bounded. Test seam.
+   */
+  unexpectedExitRespawnRetryMs?: number;
+  /**
    * Test seam: override the spawned executable (default: `claudeExecutable()`
    * from `src/runner.ts`, which is `"claude"` outside Windows). The same
    * trick is used by `src/runner/pty-process.ts` so unit tests can swap in
@@ -2058,11 +2064,14 @@ export class SessionManager {
    * so a spawn that is still handling the exit itself (session-id collision
    * retry) goes first, and this one sees the agent registered and stands down.
    */
-  private scheduleRespawnAfterExit(record: AgentRecord, code: number | null | undefined): void {
+  private scheduleRespawnAfterExit(
+    record: AgentRecord,
+    code: number | null | undefined,
+    delayMs = this.options.unexpectedExitRespawnDelayMs ?? 5000,
+  ): void {
     if (!this.options.respawnOnUnexpectedExit || this.autoRespawnSuspended) return;
     const { agent, origin } = record;
     const log = this.options.logger ?? console;
-    const delayMs = this.options.unexpectedExitRespawnDelayMs ?? 5000;
     void (async () => {
       await sleepMs(delayMs);
       // The OS's word first: the session stays fenced (or quarantined) until then.
@@ -2090,7 +2099,21 @@ export class SessionManager {
         );
         await this.spawnAgentInternal(agent, origin, 0);
       }).catch((err: unknown) => {
-        log.error(`[bus-session] CRITICAL agent=${agent.id} respawn after exit failed`, err);
+        // A spawn that throws before a process exists leaves no exit behind it, so nothing else
+        // would ever try again (a session still quarantined because the old process's exit was not
+        // yet confirmed, an ownership record not yet proved gone, a transient PTY fault). Try again
+        // later: the gate re-asks the OS each time, and the budget above bounds the attempts.
+        if (this.autoRespawnSuspended || this.agents.has(agent.id)) {
+          log.error(`[bus-session] CRITICAL agent=${agent.id} respawn after exit failed`, err);
+          return;
+        }
+        const retryMs = this.options.unexpectedExitRespawnRetryMs ?? 30_000;
+        log.error(
+          `[bus-session] CRITICAL agent=${agent.id} respawn after exit failed — the agent is DOWN; ` +
+            `trying again in ${retryMs / 1000}s (within the respawn budget)`,
+          err,
+        );
+        this.scheduleRespawnAfterExit(record, code, retryMs);
       });
     })();
   }
@@ -2136,7 +2159,7 @@ export class SessionManager {
         liftFence(handle);
       },
       (err: unknown) => {
-        console.error(
+        (this.options.logger ?? console).error(
           `[bus-session] agent=${agentId} exit not confirmed (${(err as Error)?.name ?? "error"}); session ${record.agent.session_id} is quarantined`,
         );
         quarantineSession(agentId, handle, reason);

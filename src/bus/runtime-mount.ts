@@ -46,6 +46,7 @@ import {
   type BusMcpConfigSynthesizer,
   releaseAgentJobMcpConfig,
   SessionManager,
+  type SessionManagerOptions,
   synthesizeAgentJobMcpConfig,
 } from "./session-manager";
 import { wireSlashCommands } from "./wiring";
@@ -269,6 +270,20 @@ export function resolveDaemonSocketPath(override?: string): string {
 }
 
 /**
+ * The daemon's `SessionManager`: the options every production manager needs, in ONE place.
+ *
+ * `start.ts` builds its own manager (to wire the bus and the ownership store) and hands it to
+ * `mountBusRuntime`, which bypasses the mount's default. An option turned on only in that default
+ * is therefore off in the daemon: `respawnOnUnexpectedExit` was, so an agent whose claude was
+ * killed or crashed stayed down until the container restarted. Both now build through here.
+ */
+export function createDaemonSessionManager(
+  options: Omit<SessionManagerOptions, "respawnOnUnexpectedExit">,
+): SessionManager {
+  return new SessionManager({ ...options, respawnOnUnexpectedExit: true });
+}
+
+/**
  * Injectable dependencies for {@link createRotateAgent}. Kept narrow so the
  * rotation orchestration is unit-testable without spawning a real PTY, reading
  * settings, or shelling out to the summarizer.
@@ -416,8 +431,7 @@ export async function mountBusRuntime(
 
   const bus: BusCore = opts.bus ?? new BusCoreImpl({ socketPath });
   const sessionManager: SessionManager =
-    opts.sessionManager ??
-    new SessionManager({ busSocketPath: socketPath, bus, respawnOnUnexpectedExit: true });
+    opts.sessionManager ?? createDaemonSessionManager({ busSocketPath: socketPath, bus });
 
   let busStarted = false;
   const spawned: string[] = [];

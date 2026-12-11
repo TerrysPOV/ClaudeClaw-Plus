@@ -628,10 +628,11 @@ export async function start(args: string[] = []) {
   let busRuntimeAdapterNames: readonly string[] = [];
   if (settings.runtime === "bus") {
     try {
-      const { mountBusRuntime, resolveDaemonSocketPath } = await import("../bus/runtime-mount");
+      const { createDaemonSessionManager, mountBusRuntime, resolveDaemonSocketPath } = await import(
+        "../bus/runtime-mount"
+      );
       const { resolveBusAgentConfigs } = await import("../bus/agent-resolver");
       const { BusCoreImpl } = await import("../bus/core");
-      const { SessionManager } = await import("../bus/session-manager");
       const { createFileOwnershipStore } = await import("../bus/session-ownership");
 
       const resolved = await resolveBusAgentConfigs(settings.agents, {
@@ -668,7 +669,9 @@ export async function start(args: string[] = []) {
       // own SessionManager here).
       // #595 r3: the daemon keeps an ownership record per spawned claude (agents/<id>/owner.json), so
       // a restart ends only a process it can prove it spawned. Tests inject their own store.
-      const sessionManager = new SessionManager({
+      // Built through `createDaemonSessionManager`, which turns on the respawn after an unexpected
+      // exit: a manager built here with `new SessionManager` silently left it off.
+      const sessionManager = createDaemonSessionManager({
         busSocketPath: socketPath,
         bus,
         ownershipStore: createFileOwnershipStore(),
