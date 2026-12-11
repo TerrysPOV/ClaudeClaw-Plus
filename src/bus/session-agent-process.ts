@@ -1044,7 +1044,8 @@ export class PtyAgentProcess implements AgentProcess {
    *  buffer silently stops matching, leaving the dialog unanswered and the
    *  agent stuck before the REPL. We therefore (1) strip ANSI before matching,
    *  and (2) drive the dialog by its *structure* — the selected ("❯") option +
-   *  the "Enter to confirm" affordance — rather than per-title strings.
+   *  the "Enter to confirm" affordance (matched case-insensitively: 2.1.341
+   *  renders it "enter to confirm") — rather than per-title strings.
    *
    *  Default-key safety: a dialog whose selected option is a proceed action
    *  (trust-folder, dev-channels) is confirmed with Enter. The only known
@@ -1093,7 +1094,7 @@ export class PtyAgentProcess implements AgentProcess {
     // the dev-channels dialog unanswered (#628). Regex rather than
     // toLowerCase() so the index stays an index into `buf`.
     let ec = -1;
-    for (const m of buf.matchAll(/enter to confirm/gi)) ec = m.index ?? ec;
+    for (const m of buf.matchAll(/enter\s*to\s*confirm/gi)) ec = m.index ?? ec;
     if (ec === -1) return;
     const region = buf.slice(0, ec);
     const arrow = lastSelectedOptionIndex(region);
