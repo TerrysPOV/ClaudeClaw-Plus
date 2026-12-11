@@ -23,6 +23,31 @@ function getWhisperModel(): string {
   }
 }
 
+function getWhisperLanguage(): string | undefined {
+  try {
+    return getSettings().telegram.whisperLanguage?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Argument vector for a whisper-cli run. `language` (e.g. "de" or "auto") is
+ * passed as `-l <lang>`; unset keeps whisper.cpp's own default ("en").
+ * Exported for tests.
+ */
+export function buildWhisperArgs(
+  binaryPath: string,
+  modelPath: string,
+  wavPath: string,
+  language?: string,
+): string[] {
+  const args = [binaryPath, "-m", modelPath, "-f", wavPath, "--no-timestamps"];
+  const lang = language?.trim();
+  if (lang) args.push("-l", lang);
+  return args;
+}
+
 function getModelUrl(model: string): string {
   return `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${model}.bin`;
 }
@@ -680,10 +705,12 @@ async function transcribeLocal(inputPath: string, log: WhisperDebugLog): Promise
 
   const binaryPath = getWhisperBinaryPath();
   const modelPath = getModelPath();
+  const language = getWhisperLanguage();
+  log(`voice transcribe: language=${language ?? "(whisper default)"}`);
 
   const runTranscription = async () => {
     const proc = await spawnCaptured(
-      [binaryPath, "-m", modelPath, "-f", wavPath, "--no-timestamps"],
+      buildWhisperArgs(binaryPath, modelPath, wavPath, language),
       withLibraryPath(process.env),
     );
 

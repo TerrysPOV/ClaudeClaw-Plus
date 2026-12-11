@@ -160,4 +160,14 @@ export interface TelegramApi {
     callback_query_id: string;
     text?: string;
   }): Promise<{ ok: boolean }>;
+  /**
+   * Resolve a `file_id` to a downloadable `file_path` (served under
+   * `https://api.telegram.org/file/bot<token>/<file_path>`). Optional so test
+   * fakes without it keep the metadata-only behaviour for voice/audio.
+   * `signal` bounds the call: an aborted signal rejects it.
+   */
+  getFile?(params: { file_id: string }, signal?: AbortSignal): Promise<{
+    ok: boolean;
+    result?: { file_id: string; file_path?: string; file_size?: number };
+  }>;
 }

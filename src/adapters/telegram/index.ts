@@ -30,6 +30,9 @@ import { createTelegramApi } from "./api";
 import { extractReactionDirectives } from "./directives";
 import { markdownToTelegramHtml, isTelegramHtmlParseError } from "./format";
 import { buildPromptMetadata } from "./metadata";
+import { hasTranscribableAudio, processTelegramVoice, redactToken } from "./attachments";
+import { getSettings, type AttachmentsConfig } from "../../config";
+import { transcribeAudioToText } from "../../whisper";
 import {
   ackForResolution,
   decisionStripsKeyboard,
@@ -101,6 +104,12 @@ export interface TelegramAdapterOptions {
   quietHours?: () => QuietHoursState | undefined;
   /** Optional structured logger; defaults to `console`. */
   logger?: Pick<Console, "warn" | "info" | "error">;
+  /** Attachment pipeline config; defaults to live `settings.attachments`. */
+  attachments?: AttachmentsConfig;
+  /** Voice transcriber; defaults to `transcribeAudioToText` (whisper / STT API). */
+  transcribe?: (inputPath: string) => Promise<string>;
+  /** Fetch used to download files; defaults to global `fetch` (tests inject). */
+  fetchFn?: typeof fetch;
 }
 
 /**
@@ -259,12 +268,22 @@ export class TelegramAdapter {
   /** Loop promise so `stop()` can await graceful exit. */
   private loopPromise: Promise<void> | null = null;
 
+  /** Bot token — only for file downloads; always redacted from logs. */
+  private readonly token: string;
+  private readonly attachmentsCfg?: AttachmentsConfig;
+  private readonly transcribeFn: (inputPath: string) => Promise<string>;
+  private readonly fetchFn: typeof fetch;
+
   constructor(opts: TelegramAdapterOptions) {
     if (!opts.bus) throw new Error("TelegramAdapter: `bus` is required");
     if (!opts.token) throw new Error("TelegramAdapter: `token` is required");
     if (!opts.routing) throw new Error("TelegramAdapter: `routing` is required");
 
     this.bus = opts.bus;
+    this.token = opts.token;
+    this.attachmentsCfg = opts.attachments;
+    this.transcribeFn = opts.transcribe ?? transcribeAudioToText;
+    this.fetchFn = opts.fetchFn ?? fetch;
     this.api = opts.api ?? createTelegramApi(opts.token);
     const outboxSender = (chatId: number, chunk: OutboxChunk, threadId?: number) =>
       this.sendOutboxChunk(chatId, chunk, threadId);
@@ -459,8 +478,11 @@ export class TelegramAdapter {
     if (!agentId) return;
 
     // Telegram puts captioned-photo text in `caption` — accept either.
-    const text = (message.text ?? message.caption ?? "").trim();
+    const rawText = (message.text ?? message.caption ?? "").trim();
     const metadata = buildPromptMetadata(message);
+    // Voice/audio: download + transcribe and append the manifest to the prompt
+    // text (the PTY path can't carry object metadata). Fail-soft.
+    const text = await this.appendVoiceManifest(agentId, message, rawText);
 
     // Pending `request_human` for this (agent, chat)? Route the text-bearing
     // reply as ask_answer. Per PR #113 agent #5 finding: this path GATES
@@ -1111,6 +1133,56 @@ export class TelegramAdapter {
    * chat A's placeholder. Compose with `chat_id` so each conversation tracks
    * its own outbound message.
    */
+  /**
+   * Append the voice/audio manifest (with transcript) to `text`. Returns
+   * `text` unchanged when there is nothing to transcribe or the pipeline is
+   * off; on a pipeline crash appends a notice so the upload isn't silently lost.
+   */
+  private async appendVoiceManifest(
+    agentId: string,
+    message: TelegramMessage,
+    text: string,
+  ): Promise<string> {
+    // No `getFile` on the client (test fakes): keep the metadata-only behaviour.
+    if (!hasTranscribableAudio(message) || typeof this.api.getFile !== "function") return text;
+    const withBlock = (block: string) => (text ? `${text}\n\n${block}` : block);
+    try {
+      let cfg = this.attachmentsCfg;
+      if (!cfg) {
+        try {
+          cfg = getSettings().attachments;
+        } catch {
+          return text;
+        }
+      }
+      if (!cfg?.enabled) return text;
+      // Transcription can take a while — show activity before the spinner exists.
+      try {
+        void this.api
+          .sendChatAction({ chat_id: message.chat.id, action: "typing" })
+          .catch(() => {});
+      } catch {
+        /* client without sendChatAction */
+      }
+      const manifest = await processTelegramVoice(message, {
+        api: this.api,
+        token: this.token,
+        cfg,
+        agentId,
+        fetchFn: this.fetchFn,
+        transcribe: this.transcribeFn,
+        log: (m) => this.logger.warn(m),
+      });
+      return manifest ? withBlock(manifest) : text;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        `[telegram-adapter] voice pipeline failed: ${redactToken(msg, this.token)}`,
+      );
+      return withBlock("[Attachments: voice message could not be processed — pipeline error]");
+    }
+  }
+
   /** Open an inbound receipt for a Telegram turn and arm its timeout. */
   private openTelegramReceipt(
     agentId: string,
