@@ -391,7 +391,8 @@ export async function mountBusRuntime(
 
   const bus: BusCore = opts.bus ?? new BusCoreImpl({ socketPath });
   const sessionManager: SessionManager =
-    opts.sessionManager ?? new SessionManager({ busSocketPath: socketPath, bus });
+    opts.sessionManager ??
+    new SessionManager({ busSocketPath: socketPath, bus, respawnOnUnexpectedExit: true });
 
   let busStarted = false;
   const spawned: string[] = [];
@@ -711,6 +712,8 @@ export async function mountBusRuntime(
       async stop() {
         if (stopped) return;
         stopped = true;
+        // No auto-respawn from here on: an agent that dies during teardown stays down.
+        sessionManager.suspendAutoRespawn?.();
         // Agent-job runner: cancel in-flight jobs + clear the queue so no
         // headless claude (PTY by default) outlives the daemon, and detach the handler so
         // a late `job_request` gets a clean "not enabled" error (#296 PR 3).

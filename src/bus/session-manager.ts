@@ -103,6 +103,16 @@ export interface AgentHealth {
 
 export interface SessionManagerOptions {
   /**
+   * Respawn an agent whose claude exits outside `stop()` (crash, OOM, an
+   * operator's kill). Off by default so a bare manager (tests, one-off tools)
+   * keeps the old "exit drops the agent" behaviour; the daemon's runtime mount
+   * turns it on. Without it a dead agent stays dead and every later prompt is
+   * dropped as `agent_not_registered` until the daemon is restarted.
+   */
+  respawnOnUnexpectedExit?: boolean;
+  /** Wait before such a respawn (default 5000 ms). Test seam. */
+  unexpectedExitRespawnDelayMs?: number;
+  /**
    * Test seam: override the spawned executable (default: `claudeExecutable()`
    * from `src/runner.ts`, which is `"claude"` outside Windows). The same
    * trick is used by `src/runner/pty-process.ts` so unit tests can swap in
@@ -901,6 +911,15 @@ export class SessionManager {
    * respawns have their own backpressure and bypass this budget entirely.
    */
   private readonly restartHistory = new Map<string, number[]>();
+  /**
+   * Per-agent timestamps of respawns after an unexpected exit, under the same
+   * window and cap as `restartHistory`. Kept apart from it on purpose: a
+   * natural exit deletes the `restartHistory` entry, which would reset this
+   * budget on every crash and let a crash-on-boot loop for ever.
+   */
+  private readonly exitRespawnHistory = new Map<string, number[]>();
+  /** Set by `suspendAutoRespawn()` when the daemon tears down: no respawn after that. */
+  private autoRespawnSuspended = false;
   /** #402: tailers constructed per agent, in order — see JsonlTailerOptions.generation. */
   private readonly tailerGeneration = new Map<string, number>();
   /**
@@ -1483,6 +1502,7 @@ export class SessionManager {
         // must also drop the restart-budget entry so a churn of distinct
         // agent ids can't leak number[] entries for the life of the manager.
         this.restartHistory.delete(agent.id);
+        if (!current.stopping) this.scheduleRespawnAfterExit(current, code);
       }
     });
 
@@ -1922,6 +1942,59 @@ export class SessionManager {
           }, 2000).unref?.();
         });
     });
+  }
+
+  /**
+   * Stop respawning agents that exit outside `stop()`. The runtime mount calls
+   * this first thing in its teardown, so an agent that dies while the daemon
+   * shuts down is not brought back behind its back.
+   */
+  suspendAutoRespawn(): void {
+    this.autoRespawnSuspended = true;
+  }
+
+  /**
+   * An agent's claude exited outside `stop()`. Bring it back on the SAME
+   * session (resume, context kept) once the OS has confirmed the old process
+   * is gone, rate-limited like `restart()`. Runs through the lifecycle queue,
+   * so a spawn that is still handling the exit itself (session-id collision
+   * retry) goes first, and this one sees the agent registered and stands down.
+   */
+  private scheduleRespawnAfterExit(record: AgentRecord, code: number | null | undefined): void {
+    if (!this.options.respawnOnUnexpectedExit || this.autoRespawnSuspended) return;
+    const { agent, origin } = record;
+    const log = this.options.logger ?? console;
+    const delayMs = this.options.unexpectedExitRespawnDelayMs ?? 5000;
+    void (async () => {
+      await sleepMs(delayMs);
+      // The OS's word first: the session stays fenced (or quarantined) until then.
+      await (this.retirementRuns.get(record) ?? Promise.resolve());
+      await this.enqueueLifecycle(agent.id, async () => {
+        if (this.autoRespawnSuspended || this.agents.has(agent.id)) return;
+        const nowMs = (this.options.now ?? Date.now)();
+        const history = this.exitRespawnHistory.get(agent.id) ?? [];
+        for (let i = history.length - 1; i >= 0; i--) {
+          if (nowMs - (history[i] as number) >= RESTART_WINDOW_MS) history.splice(i, 1);
+        }
+        this.exitRespawnHistory.set(agent.id, history);
+        if (history.length >= MAX_RESTARTS_PER_WINDOW) {
+          log.error(
+            `[bus-session] CRITICAL agent=${agent.id} exited (code=${code}) after ${history.length} ` +
+              `respawns in ${RESTART_WINDOW_MS / 60000}min — auto-respawn SUSPENDED, ` +
+              `operator intervention required`,
+          );
+          return;
+        }
+        history.push(nowMs);
+        log.warn(
+          `[bus-session] agent=${agent.id} exited outside stop() (code=${code}) — respawning ` +
+            `(${history.length}/${MAX_RESTARTS_PER_WINDOW} in ${RESTART_WINDOW_MS / 60000}min)`,
+        );
+        await this.spawnAgentInternal(agent, origin, 0);
+      }).catch((err: unknown) => {
+        log.error(`[bus-session] CRITICAL agent=${agent.id} respawn after exit failed`, err);
+      });
+    })();
   }
 
   /**
