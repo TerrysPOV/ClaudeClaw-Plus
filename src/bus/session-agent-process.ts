@@ -1088,7 +1088,12 @@ export class PtyAgentProcess implements AgentProcess {
     // Use the LAST affordance: the buffer accumulates across dialogs, so an
     // earlier (already-answered) dialog's text may still be present above the
     // current one.
-    const ec = buf.lastIndexOf("Enter to confirm");
+    // Case-insensitive: 2.1.341 renders the affordance in lower case
+    // ("enter to confirm · esc to cancel"), and a case-sensitive lookup left
+    // the dev-channels dialog unanswered (#628). Regex rather than
+    // toLowerCase() so the index stays an index into `buf`.
+    let ec = -1;
+    for (const m of buf.matchAll(/enter to confirm/gi)) ec = m.index ?? ec;
     if (ec === -1) return;
     const region = buf.slice(0, ec);
     const arrow = lastSelectedOptionIndex(region);

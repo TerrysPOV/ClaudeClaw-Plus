@@ -351,6 +351,21 @@ describe("PtyAgentProcess boot-dialog watcher (structural / ANSI-resilient)", ()
     expect(writes).toEqual(["\r"]);
   });
 
+  it("answers the dev-channels dialog when the affordance is lower case (2.1.341, #628)", () => {
+    const { handle, writes, emit } = bootPty();
+    new PtyAgentProcess("alpha-lc", handle);
+    // Exact screen from the 2.1.341 nightly: "enter to confirm · esc to cancel"
+    // in lower case. A case-sensitive "Enter to confirm" lookup sends nothing.
+    emit(
+      "WARNING: Loading development channels\r\n" +
+        " Channels: plugin:plus-bus@local\r\n" +
+        " ❯ 1. I am using this for local development\r\n" +
+        "   2. Exit\r\n" +
+        " enter to confirm · esc to cancel",
+    );
+    expect(writes).toEqual(["\r"]);
+  });
+
   it("answers the new trust-folder dialog with Enter (default = trust)", () => {
     const { handle, writes, emit } = bootPty();
     new PtyAgentProcess("beta", handle);
