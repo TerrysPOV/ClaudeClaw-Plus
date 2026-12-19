@@ -41,6 +41,8 @@ export class McpServerProcess {
   private restartHook?: (name: string, reason: string) => void;
   private stopping = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True while _doRestart() drives start(): a failed recovery must keep its backoff retry. */
+  private recovering = false;
   /** Fires after the server has been stably "up" for CRASH_WINDOW_MS, resetting
    *  the crash counters so the restart backoff reflects the CURRENT crash burst
    *  rather than the process lifetime. Cancelled by the next crash, so a tight
@@ -152,7 +154,8 @@ export class McpServerProcess {
       // A transport close/error during the handshake already ran _handleCrash(), which armed a
       // restart timer. start() is reporting failure to its caller, so nothing may respawn this
       // server behind that caller's back (an untracked child that stop() could not reach).
-      if (this.restartTimer !== null) {
+      // Not during supervised recovery: there the armed timer is the next retry.
+      if (!this.recovering && this.restartTimer !== null) {
         clearTimeout(this.restartTimer);
         this.restartTimer = null;
       }
@@ -308,7 +311,12 @@ export class McpServerProcess {
       const oldTransport = this.transport;
       this.client = null;
       this.transport = null;
-      await this.start();
+      this.recovering = true;
+      try {
+        await this.start();
+      } finally {
+        this.recovering = false;
+      }
       // Close old transport after new generation is live — stale handlers are discarded by gen guard
       try {
         await oldClient?.close();

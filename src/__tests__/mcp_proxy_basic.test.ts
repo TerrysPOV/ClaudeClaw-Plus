@@ -481,4 +481,16 @@ describe("McpServerProcess — startup failure cleanup (zombie prevention)", () 
     await proc.stop(); // child was closed by the catch; must not throw
     expect(proc.status).toBe("stopped");
   });
+
+  it("keeps the backoff retry when a supervised recovery's start() fails", async () => {
+    const proc = new McpServerProcess("recover-test", {
+      command: "node",
+      args: ["-e", "process.exit(1)"],
+    });
+    await (proc as unknown as { _doRestart(): Promise<void> })._doRestart();
+    // The failed recovery must leave the next attempt scheduled, not silently disable the server.
+    expect((proc as unknown as { restartTimer: unknown }).restartTimer).not.toBeNull();
+    await proc.stop();
+    expect(proc.status).toBe("stopped");
+  });
 });
