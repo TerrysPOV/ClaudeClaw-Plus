@@ -455,4 +455,30 @@ describe("McpServerProcess — startup failure cleanup (zombie prevention)", () 
     await proc.stop(); // must not throw
     expect(proc.status).toBe("stopped");
   });
+
+  it("rejects promptly and arms no restart when the transport errors mid-handshake", async () => {
+    // A live child that never answers `initialize`: only the transport's own error can end start().
+    const proc = new McpServerProcess("hang-test", {
+      command: "node",
+      args: ["-e", "setTimeout(() => {}, 30000)"],
+    });
+    const started = proc.start().then(
+      () => "resolved",
+      (e: Error) => e.message,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const transport = (proc as unknown as { transport: { onerror?: (e: Error) => void } })
+      .transport;
+    transport.onerror?.(new Error("stdin write failed"));
+
+    const outcome = await Promise.race([
+      started,
+      new Promise<string>((r) => setTimeout(() => r("HUNG"), 3000)),
+    ]);
+    expect(outcome).toBe("stdin write failed");
+    expect(proc.status).toBe("failed");
+    expect((proc as unknown as { restartTimer: unknown }).restartTimer).toBeNull();
+    await proc.stop(); // child was closed by the catch; must not throw
+    expect(proc.status).toBe("stopped");
+  });
 });

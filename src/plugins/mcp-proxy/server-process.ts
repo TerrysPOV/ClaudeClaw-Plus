@@ -149,6 +149,13 @@ export class McpServerProcess {
       ]));
     } catch (err) {
       this.status = "failed";
+      // A transport close/error during the handshake already ran _handleCrash(), which armed a
+      // restart timer. start() is reporting failure to its caller, so nothing may respawn this
+      // server behind that caller's back (an untracked child that stop() could not reach).
+      if (this.restartTimer !== null) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+      }
       try {
         await this.client?.close();
       } catch {}
