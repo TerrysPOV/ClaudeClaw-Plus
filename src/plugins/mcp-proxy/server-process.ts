@@ -41,6 +41,8 @@ export class McpServerProcess {
   private restartHook?: (name: string, reason: string) => void;
   private stopping = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True while _doRestart() drives start(): a failed recovery must keep its backoff retry. */
+  private recovering = false;
   /** Fires after the server has been stably "up" for CRASH_WINDOW_MS, resetting
    *  the crash counters so the restart backoff reflects the CURRENT crash burst
    *  rather than the process lifetime. Cancelled by the next crash, so a tight
@@ -111,12 +113,23 @@ export class McpServerProcess {
     // `onerror` and `onclose` fire for the same generation. Without this flag both
     // would call _handleCrash, scheduling two restart timers and double-spawning.
     let crashHandled = false;
+    // A child that dies mid-handshake can leave `connect()`/`listTools()` waiting on a reply that
+    // will never come (the SDK only rejects pending requests on its own `close` path, and a dead
+    // stdin surfaces as `onerror`, not a rejection): the call then sits until the SDK's 60 s
+    // request timeout. Surface the transport's own close/error as a startup failure instead.
+    let failStartup: (err: Error) => void = () => {};
+    const startupFailed = new Promise<never>((_, reject) => {
+      failStartup = reject;
+    });
+    startupFailed.catch(() => {}); // never an unhandled rejection once start() has moved on
     this.transport.onclose = () => {
+      failStartup(new Error(`MCP server '${this.name}' closed during startup`));
       if (this.generation !== gen || crashHandled) return;
       crashHandled = true;
       this._handleCrash("transport closed");
     };
     this.transport.onerror = (err) => {
+      failStartup(err);
       if (this.generation !== gen || crashHandled) return;
       crashHandled = true;
       this._handleCrash(`transport error: ${err.message}`);
@@ -127,10 +140,25 @@ export class McpServerProcess {
     // upstream servers are flaky at startup.
     let tools: Awaited<ReturnType<Client["listTools"]>>["tools"];
     try {
-      await this.client.connect(this.transport);
-      ({ tools } = await this.client.listTools());
+      const client = this.client;
+      const transport = this.transport;
+      ({ tools } = await Promise.race([
+        (async () => {
+          await client.connect(transport);
+          return client.listTools();
+        })(),
+        startupFailed,
+      ]));
     } catch (err) {
       this.status = "failed";
+      // A transport close/error during the handshake already ran _handleCrash(), which armed a
+      // restart timer. start() is reporting failure to its caller, so nothing may respawn this
+      // server behind that caller's back (an untracked child that stop() could not reach).
+      // Not during supervised recovery: there the armed timer is the next retry.
+      if (!this.recovering && this.restartTimer !== null) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+      }
       try {
         await this.client?.close();
       } catch {}
@@ -283,7 +311,12 @@ export class McpServerProcess {
       const oldTransport = this.transport;
       this.client = null;
       this.transport = null;
-      await this.start();
+      this.recovering = true;
+      try {
+        await this.start();
+      } finally {
+        this.recovering = false;
+      }
       // Close old transport after new generation is live — stale handlers are discarded by gen guard
       try {
         await oldClient?.close();

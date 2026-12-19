@@ -455,4 +455,42 @@ describe("McpServerProcess — startup failure cleanup (zombie prevention)", () 
     await proc.stop(); // must not throw
     expect(proc.status).toBe("stopped");
   });
+
+  it("rejects promptly and arms no restart when the transport errors mid-handshake", async () => {
+    // A live child that never answers `initialize`: only the transport's own error can end start().
+    const proc = new McpServerProcess("hang-test", {
+      command: "node",
+      args: ["-e", "setTimeout(() => {}, 30000)"],
+    });
+    const started = proc.start().then(
+      () => "resolved",
+      (e: Error) => e.message,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const transport = (proc as unknown as { transport: { onerror?: (e: Error) => void } })
+      .transport;
+    transport.onerror?.(new Error("stdin write failed"));
+
+    const outcome = await Promise.race([
+      started,
+      new Promise<string>((r) => setTimeout(() => r("HUNG"), 3000)),
+    ]);
+    expect(outcome).toBe("stdin write failed");
+    expect(proc.status).toBe("failed");
+    expect((proc as unknown as { restartTimer: unknown }).restartTimer).toBeNull();
+    await proc.stop(); // child was closed by the catch; must not throw
+    expect(proc.status).toBe("stopped");
+  });
+
+  it("keeps the backoff retry when a supervised recovery's start() fails", async () => {
+    const proc = new McpServerProcess("recover-test", {
+      command: "node",
+      args: ["-e", "process.exit(1)"],
+    });
+    await (proc as unknown as { _doRestart(): Promise<void> })._doRestart();
+    // The failed recovery must leave the next attempt scheduled, not silently disable the server.
+    expect((proc as unknown as { restartTimer: unknown }).restartTimer).not.toBeNull();
+    await proc.stop();
+    expect(proc.status).toBe("stopped");
+  });
 });
