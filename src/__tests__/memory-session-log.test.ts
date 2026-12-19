@@ -3,7 +3,6 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -148,8 +147,35 @@ describe("appendSessionLogEntry", () => {
 
   test("a failed write throws and leaves the original untouched", () => {
     writeFileSync(mem, BASE);
-    mkdirSync(`${mem}.${process.pid}.tmp`);
-    expect(() => appendSessionLogEntry(mem, "- one", 200, mtime())).toThrow();
+    chmodSync(dir, 0o500);
+    try {
+      expect(() => appendSessionLogEntry(mem, "- one", 200, mtime())).toThrow();
+    } finally {
+      chmodSync(dir, 0o700);
+    }
     expect(readFileSync(mem, "utf8")).toBe(BASE);
+  });
+
+  test("the cap stops at a tab-separated or top-level heading too", () => {
+    const log = Array.from({ length: 150 }, (_, i) => `- old ${i}`).join("\n");
+    const notes = Array.from({ length: 60 }, (_, i) => `- note ${i}`).join("\n");
+    for (const head of ["##\tNotes", "# Notes", "   ## Notes"]) {
+      writeFileSync(mem, `# Memory\n\n## Session Log\n${log}\n\n${head}\n${notes}\n`);
+      appendSessionLogEntry(mem, "- fresh", 200, mtime());
+      expect(readFileSync(mem, "utf8")).toContain("- note 59");
+    }
+  });
+
+  test("a temp file never exposes a 0600 memory to the group", () => {
+    writeFileSync(mem, BASE);
+    chmodSync(mem, 0o600);
+    const before = process.umask(0o022);
+    try {
+      appendSessionLogEntry(mem, "- one", 200, mtime());
+    } finally {
+      process.umask(before);
+    }
+    expect(statSync(mem).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dir)).toEqual(["MEMORY.md"]);
   });
 });

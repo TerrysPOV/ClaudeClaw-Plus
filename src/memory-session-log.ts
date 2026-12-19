@@ -7,6 +7,7 @@
  * its mode is kept and a symlinked MEMORY.md is written through. The cap trims
  * only the log section, from its oldest end; other sections stay.
  */
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   readFileSync,
@@ -18,6 +19,8 @@ import {
 } from "node:fs";
 
 const LOG_HEADING = /^## Session Log[ \t]*\r?$/;
+// The log section ends at the next heading of the same or a higher level (# or ##).
+const SECTION_END = /^ {0,3}#{1,2}(?:[ \t]|\r?$)/;
 
 // mtime of our own last write per file: a run that started before another run's
 // fallback must not mistake that write for the model's and drop its entry.
@@ -41,25 +44,32 @@ export function appendSessionLogEntry(
   if (start === -1) return "no-marker";
   lines.splice(start + 1, 0, content.includes("\r\n") ? `${entry}\r` : entry);
 
-  // Section = heading line .. next "## " heading (or end of file). Over the cap, drop
+  // Section = heading line .. next "#"/"##" heading (or end of file). Over the cap, drop
   // the oldest (last) log lines; keep the heading, the new entry and blank separators.
-  let end = lines.findIndex((l, i) => i > start && l.startsWith("## "));
+  let end = lines.findIndex((l, i) => i > start && SECTION_END.test(l));
   if (end === -1) end = lines.length;
   for (let i = end - 1; i > start + 1 && lines.length > maxLines; i--) {
     if (lines[i].trim() !== "") lines.splice(i, 1);
   }
 
-  const tmp = `${target}.${process.pid}.tmp`;
+  // Exclusive create with the source's mode from the first byte (umask can only narrow it).
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, lines.join("\n"), "utf8");
+    writeFileSync(tmp, lines.join("\n"), { encoding: "utf8", mode, flag: "wx" });
     chmodSync(tmp, mode);
+    const stagedMtime = statSync(tmp).mtimeMs; // rename keeps it
+    // Last look before replacing: a save that landed while we staged must not be overwritten.
+    if (statSync(target).mtimeMs > mtimeMs) {
+      unlinkSync(tmp);
+      return "changed-since-start";
+    }
     renameSync(tmp, target);
+    ownWrites.set(target, stagedMtime);
   } catch (err) {
     try {
       unlinkSync(tmp);
     } catch {}
     throw err;
   }
-  ownWrites.set(target, statSync(target).mtimeMs);
   return "written";
 }
