@@ -145,16 +145,19 @@ describe("appendSessionLogEntry", () => {
     expect(readFileSync(mem, "utf8")).toBe("# Memory\r\n\r\n## Session Log\r\n- x\r\n- a\r\n");
   });
 
-  test("a failed write throws and leaves the original untouched", () => {
-    writeFileSync(mem, BASE);
-    chmodSync(dir, 0o500);
-    try {
-      expect(() => appendSessionLogEntry(mem, "- one", 200, mtime())).toThrow();
-    } finally {
-      chmodSync(dir, 0o700);
-    }
-    expect(readFileSync(mem, "utf8")).toBe(BASE);
-  });
+  test.skipIf(process.getuid?.() === 0)(
+    "a failed write throws and leaves the original untouched",
+    () => {
+      writeFileSync(mem, BASE);
+      chmodSync(dir, 0o500);
+      try {
+        expect(() => appendSessionLogEntry(mem, "- one", 200, mtime())).toThrow();
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+      expect(readFileSync(mem, "utf8")).toBe(BASE);
+    },
+  );
 
   test("the cap stops at a tab-separated or top-level heading too", () => {
     const log = Array.from({ length: 150 }, (_, i) => `- old ${i}`).join("\n");
@@ -177,5 +180,17 @@ describe("appendSessionLogEntry", () => {
     }
     expect(statSync(mem).mode & 0o777).toBe(0o600);
     expect(readdirSync(dir)).toEqual(["MEMORY.md"]);
+  });
+
+  test("a 199-line-plus-entry file with a final newline keeps all its lines", () => {
+    const log = Array.from({ length: 197 }, (_, i) => `- old ${i}`).join("\n");
+    writeFileSync(mem, `# Memory\n## Session Log\n${log}\n`);
+    appendSessionLogEntry(mem, "- fresh", 200, mtime());
+    expect(readFileSync(mem, "utf8")).toContain("- old 196");
+  });
+
+  test("an indented heading is still the marker", () => {
+    writeFileSync(mem, "# Memory\n  ## Session Log\n- a\n");
+    expect(appendSessionLogEntry(mem, "- x", 200, mtime())).toBe("written");
   });
 });

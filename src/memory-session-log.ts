@@ -10,6 +10,8 @@
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -18,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs";
 
-const LOG_HEADING = /^## Session Log[ \t]*\r?$/;
+const LOG_HEADING = /^ {0,3}## Session Log[ \t]*\r?$/;
 // The log section ends at the next heading of the same or a higher level (# or ##).
 const SECTION_END = /^ {0,3}#{1,2}(?:[ \t]|\r?$)/;
 
@@ -35,7 +37,7 @@ export function appendSessionLogEntry(
   mtimeBefore: number,
 ): SessionLogResult {
   const target = realpathSync(memPath);
-  const { mtimeMs, mode } = statSync(target);
+  const { mtimeMs, mode, ino } = statSync(target);
   // The model (or anything but this module) wrote the file since this run started.
   if (mtimeMs > Math.max(mtimeBefore, ownWrites.get(target) ?? 0)) return "changed-since-start";
   const content = readFileSync(target, "utf8");
@@ -48,18 +50,27 @@ export function appendSessionLogEntry(
   // the oldest (last) log lines; keep the heading, the new entry and blank separators.
   let end = lines.findIndex((l, i) => i > start && SECTION_END.test(l));
   if (end === -1) end = lines.length;
-  for (let i = end - 1; i > start + 1 && lines.length > maxLines; i--) {
+  // A final newline makes split() end with "" that is not a physical line.
+  const physical = () => lines.length - (lines[lines.length - 1] === "" ? 1 : 0);
+  for (let i = end - 1; i > start + 1 && physical() > maxLines; i--) {
     if (lines[i].trim() !== "") lines.splice(i, 1);
   }
 
   // Exclusive create with the source's mode from the first byte (umask can only narrow it).
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  // Exclusive create first: only a file this call created is ever cleaned up.
+  const fd = openSync(tmp, "wx", mode);
   try {
-    writeFileSync(tmp, lines.join("\n"), { encoding: "utf8", mode, flag: "wx" });
+    try {
+      writeFileSync(fd, lines.join("\n"), "utf8");
+    } finally {
+      closeSync(fd);
+    }
     chmodSync(tmp, mode);
     const stagedMtime = statSync(tmp).mtimeMs; // rename keeps it
-    // Last look before replacing: a save that landed while we staged must not be overwritten.
-    if (statSync(target).mtimeMs > mtimeMs) {
+    // Last look before replacing: a save or a replaced file during staging must not be overwritten.
+    const now = statSync(target);
+    if (now.mtimeMs > mtimeMs || now.ino !== ino) {
       unlinkSync(tmp);
       return "changed-since-start";
     }
