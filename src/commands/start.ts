@@ -1204,8 +1204,8 @@ export async function start(args: string[] = []) {
     // #634: one failed spawn (e.g. bun-pty's "PTY spawn failed" while the
     // `claude` executable is being replaced) used to drop the daemon to the
     // legacy surfaces for its whole life. Retry a few times first (seconds,
-    // not a long outage); a failed batch is already rolled back, so another
-    // attempt starts clean. A shutdown during the wait stops the retries.
+    // not a long outage), only when the failed attempt started no process
+    // (see deferred-spawn.ts). A shutdown during the wait stops the retries.
     const { spawnWithRetry, legacyFallbackNotice } = await import("../bus/deferred-spawn");
     try {
       const handle = busRuntimeHandle;

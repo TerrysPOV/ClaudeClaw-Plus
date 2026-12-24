@@ -10,8 +10,13 @@ import { join } from "node:path";
 import {
   DEFERRED_SPAWN_RETRY_DELAYS_MS,
   legacyFallbackNotice,
+  nothingLeftRunning,
   spawnWithRetry,
 } from "../deferred-spawn";
+import { AgentBatchSpawnError } from "../runtime-mount";
+import { markSpawnNotStarted } from "../session-manager";
+
+const always = () => true;
 
 function flaky(failures: number, message = 'failed to spawn agent="default": PTY spawn failed') {
   let calls = 0;
@@ -28,6 +33,7 @@ describe("spawnWithRetry", () => {
     const sleeps: number[] = [];
     const warns: string[] = [];
     const r = await spawnWithRetry(f.spawn, {
+      isRetryable: always,
       sleep: async (ms) => void sleeps.push(ms),
       warn: (l) => void warns.push(l),
     });
@@ -42,6 +48,7 @@ describe("spawnWithRetry", () => {
     const sleeps: number[] = [];
     const warns: string[] = [];
     const r = await spawnWithRetry(f.spawn, {
+      isRetryable: always,
       delaysMs: [5, 15],
       sleep: async (ms) => void sleeps.push(ms),
       warn: (l) => void warns.push(l),
@@ -60,6 +67,7 @@ describe("spawnWithRetry", () => {
     let caught: unknown;
     try {
       await spawnWithRetry(f.spawn, {
+        isRetryable: always,
         delaysMs: [1, 1],
         sleep: async () => {},
         warn: (l) => void warns.push(l),
@@ -78,6 +86,7 @@ describe("spawnWithRetry", () => {
     let caught: unknown;
     try {
       await spawnWithRetry(f.spawn, {
+        isRetryable: always,
         delaysMs: [1, 1],
         sleep: async () => {
           stopping = true; // SIGTERM lands during the wait
@@ -92,8 +101,44 @@ describe("spawnWithRetry", () => {
     expect(f.calls()).toBe(1);
   });
 
+  it("does not retry a failure that left a started agent behind", async () => {
+    let calls = 0;
+    const spawn = async () => {
+      calls++;
+      throw new AgentBatchSpawnError('failed to spawn agent="b": boom', ["a"], new Error("boom"));
+    };
+    await expect(
+      spawnWithRetry(spawn, { delaysMs: [1, 1], sleep: async () => {}, warn: () => {} }),
+    ).rejects.toBeInstanceOf(AgentBatchSpawnError);
+    expect(calls).toBe(1);
+  });
+
   it("defaults to three attempts", () => {
     expect(DEFERRED_SPAWN_RETRY_DELAYS_MS.length + 1).toBe(3);
+  });
+});
+
+describe("nothingLeftRunning", () => {
+  const notStarted = () => {
+    const e = new Error("PTY spawn failed");
+    markSpawnNotStarted(e);
+    return e;
+  };
+  it("is true only when the failing agent started no process and nothing was rolled back", () => {
+    expect(nothingLeftRunning(new AgentBatchSpawnError("x", [], notStarted()))).toBe(true);
+  });
+  it("is false when the batch rolled an agent back", () => {
+    expect(nothingLeftRunning(new AgentBatchSpawnError("x", ["a"], notStarted()))).toBe(false);
+  });
+  it("is false when the failure came after the process existed (unmarked cause)", () => {
+    // e.g. SpawnUnrecordedError or a persisted session collision
+    expect(nothingLeftRunning(new AgentBatchSpawnError("x", [], new Error("unrecorded")))).toBe(
+      false,
+    );
+  });
+  it("is false for anything that is not a batch error", () => {
+    expect(nothingLeftRunning(notStarted())).toBe(false);
+    expect(nothingLeftRunning("boom")).toBe(false);
   });
 });
 

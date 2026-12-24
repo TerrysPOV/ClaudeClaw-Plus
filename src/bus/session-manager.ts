@@ -597,6 +597,22 @@ const CLEAR_STOP_BOUND_MS = 8000;
 const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Errors thrown before the agent's process existed (trust self-heal, the
+ * session gate, the spawn primitive itself, e.g. bun-pty's "PTY spawn failed").
+ * Nothing of such an attempt survives, so a caller may retry it (#634). An
+ * error thrown after the process existed is never marked.
+ */
+const spawnNotStarted = new WeakSet<object>();
+
+export function markSpawnNotStarted(err: unknown): void {
+  if (typeof err === "object" && err !== null) spawnNotStarted.add(err);
+}
+
+export function isSpawnNotStarted(err: unknown): boolean {
+  return typeof err === "object" && err !== null && spawnNotStarted.has(err);
+}
+
+/**
  * A spawn failed because the process it started could not be recorded (#595 r4). `retired` says
  * whether the OS confirmed the unrecorded process gone; when it did not, its session is quarantined.
  */
@@ -1337,6 +1353,7 @@ export class SessionManager {
       }
     } catch (err) {
       this.cleanupAgentMcpConfig(mcpConfigCwd, agent.id);
+      markSpawnNotStarted(err);
       throw err;
     }
 
