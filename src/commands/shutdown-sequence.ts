@@ -12,6 +12,8 @@
 export interface ShutdownController {
   /** First call: `"start"`. Every later call (a second SIGTERM/SIGINT): `"abort"`. */
   request(): "start" | "abort";
+  /** True once the first signal arrived (shutdown under way). */
+  readonly requested: boolean;
   /** True once a second signal arrived. */
   readonly aborted: boolean;
   /** Fires on that second signal; hand it to anything that waits (drain, save). */
@@ -29,6 +31,9 @@ export function createShutdownController(): ShutdownController {
       }
       controller.abort();
       return "abort";
+    },
+    get requested() {
+      return requested;
     },
     get aborted() {
       return controller.signal.aborted;

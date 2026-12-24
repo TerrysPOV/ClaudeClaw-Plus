@@ -1201,8 +1201,17 @@ export async function start(args: string[] = []) {
   // matching a mount failure (the legacy adapter init was skipped at the gate
   // because busRuntimeHandle was non-null — re-run it here).
   if (busRuntimeHandle) {
+    // #634: one failed spawn (e.g. bun-pty's "PTY spawn failed" while the
+    // `claude` executable is being replaced) used to drop the daemon to the
+    // legacy surfaces for its whole life. Retry a few times first (seconds,
+    // not a long outage), only when the failed attempt started no process
+    // (see deferred-spawn.ts). A shutdown during the wait stops the retries.
+    const { spawnWithRetry, legacyFallbackNotice } = await import("../bus/deferred-spawn");
     try {
-      await busRuntimeHandle.spawnAgents();
+      const handle = busRuntimeHandle;
+      await spawnWithRetry(() => handle.spawnAgents(), {
+        shouldStop: () => shutdownCtl.requested,
+      });
       busRuntimeSpawnedAgents = busRuntimeHandle.spawnedAgentIds;
 
       // Issue #165 / PR #123 Codex P2: wire adapters AFTER agents are
@@ -1327,6 +1336,9 @@ export async function start(args: string[] = []) {
         `[${ts()}] Bus runtime: deferred agent spawn failed — tearing down and falling back to legacy command surfaces`,
         spawnErr,
       );
+      // #634: stderr alone is easy to miss (it often goes to another file);
+      // say it on stdout too, next to the startup banner.
+      console.log(`[${ts()}] ${legacyFallbackNotice(spawnErr)}`);
       // #294: tear down the kanban subscriber alongside the bus on rollback.
       // Inside this catch, `kanbanTracker` narrows to `never` purely as a tsc
       // error-recovery artifact cascading from the pre-existing type errors

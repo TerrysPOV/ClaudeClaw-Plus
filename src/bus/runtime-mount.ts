@@ -61,6 +61,23 @@ import { StallWatchdog, DEFAULT_STALL_CONFIG, type StallWatchdogConfig } from ".
 import { createStallAlertNotifier } from "./stall-alert-delivery";
 import { probeProcessTreeCpu, classifyKill, appendStallKillAudit } from "./stall-forensics";
 
+/**
+ * Thrown by a failed spawn batch. `rolledBack` lists the agents of that batch
+ * that had started and were stopped again: when it is not empty, a stopped
+ * process may not be confirmed gone yet, so a caller must not retry the batch
+ * on its own (#634).
+ */
+export class AgentBatchSpawnError extends Error {
+  constructor(
+    message: string,
+    readonly rolledBack: readonly string[],
+    cause: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "AgentBatchSpawnError";
+  }
+}
+
 export interface BusRuntimeHandle {
   /** The mounted BusCore. Adapters / tests subscribe via this. */
   bus: BusCore;
@@ -545,9 +562,10 @@ export async function mountBusRuntime(
             const idx = spawned.lastIndexOf(id);
             if (idx >= 0) spawned.splice(idx, 1);
           }
-          throw new Error(
+          throw new AgentBatchSpawnError(
             `[bus-runtime] failed to spawn agent="${agent.id}": ${err instanceof Error ? err.message : String(err)}`,
-            { cause: err },
+            spawnedThisBatch,
+            err,
           );
         }
       }

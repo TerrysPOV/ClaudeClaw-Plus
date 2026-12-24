@@ -32,9 +32,9 @@
 
 import { spawn as nodeSpawnChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NATIVE_SCHEDULING_TOOLS_BLOCKLIST } from "../config";
 import { claudeExecutable, cleanSpawnEnv, withCleanProcessEnv } from "../runner";
@@ -596,6 +596,50 @@ const CLEAR_STOP_BOUND_MS = 8000;
 
 const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** #634: how long a spawn waits for the previous identity's revoke before going on anyway. */
+const PENDING_REVOKE_WAIT_MS = 5_000;
+
+/**
+ * #634: true when `cmd` cannot be executed: an explicit path (resolved against the agent's cwd,
+ * as the spawn does) that is not executable, or a bare name that is neither in the agent's cwd
+ * (portable-pty looks there first) nor on the child's or the daemon's PATH.
+ */
+export function executableMissing(
+  cmd: string,
+  childPath: string | undefined,
+  cwd: string,
+): boolean {
+  if (cmd.includes("/")) {
+    try {
+      accessSync(isAbsolute(cmd) ? cmd : join(cwd, cmd), fsConstants.X_OK);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  if (existsSync(join(cwd, cmd))) return false;
+  for (const path of [childPath, process.env.PATH]) {
+    if (path && Bun.which(cmd, { PATH: path })) return false;
+  }
+  return true;
+}
+
+/**
+ * Errors thrown before the agent's process existed (trust self-heal, the
+ * session gate, the spawn primitive itself, e.g. bun-pty's "PTY spawn failed").
+ * Nothing of such an attempt survives, so a caller may retry it (#634). An
+ * error thrown after the process existed is never marked.
+ */
+const spawnNotStarted = new WeakSet<object>();
+
+export function markSpawnNotStarted(err: unknown): void {
+  if (typeof err === "object" && err !== null) spawnNotStarted.add(err);
+}
+
+export function isSpawnNotStarted(err: unknown): boolean {
+  return typeof err === "object" && err !== null && spawnNotStarted.has(err);
+}
+
 /**
  * A spawn failed because the process it started could not be recorded (#595 r4). `retired` says
  * whether the OS confirmed the unrecorded process gone; when it did not, its session is quarantined.
@@ -927,6 +971,8 @@ export class SessionManager {
    * Entries never reject (a failed confirmation quarantines the session instead).
    */
   private readonly retirements = new Map<string, Promise<void>>();
+  /** #634: an MCP identity revoke still in flight, per agent; a new spawn waits for it (bounded). */
+  private readonly pendingRevokes = new Map<string, Promise<void>>();
   /** In-flight `clearSession()` per agent: a second `/clear` joins the first instead of racing it. */
   private readonly clearInFlight = new Map<string, Promise<void>>();
   /**
@@ -1293,6 +1339,20 @@ export class SessionManager {
     // process's flags, so appending claude flags would corrupt it.
     let mcpConfigCwd: string | undefined;
     if (this.options.argsOverride === undefined) {
+      // #634: the previous identity of this agent (e.g. a failed attempt just before) must finish
+      // its revoke first, or its cleanup can close the transport the new identity opens.
+      const revoking = this.pendingRevokes.get(agent.id);
+      if (revoking) {
+        const settled = await Promise.race([
+          revoking.then(() => true),
+          sleepMs(PENDING_REVOKE_WAIT_MS).then(() => false),
+        ]);
+        if (!settled) {
+          (this.options.logger ?? console).warn(
+            `[bus-session] agent=${agent.id} previous mcp identity revoke still pending after ${PENDING_REVOKE_WAIT_MS} ms — spawning anyway`,
+          );
+        }
+      }
       const synthesizedPath = synthesizeBusMcpConfig(agent, this.mcpSynth, realCwd);
       if (synthesizedPath) {
         args.push("--mcp-config", synthesizedPath);
@@ -1307,6 +1367,9 @@ export class SessionManager {
     // cleanup, so without this the just-failed agent's identity is never
     // revoked and its file never deleted. Clean up then re-throw.
     let proc: PtyAgentProcess | ChildAgentProcess;
+    let primitiveCalled = false;
+    let missingBefore = false;
+    const cmd = this.options.commandOverride ?? claudeExecutable();
     try {
       // Issue #528: an interactive claude stalls on the trust dialog ("No,
       // exit" preselected) the first time it runs in a cwd. The legacy PTY
@@ -1326,6 +1389,10 @@ export class SessionManager {
       // unconfirmed writer on is not started beside it.
       await this.retirements.get(agent.id); // a retirement of this agent's last process, if any
       await assertSessionWritable({ sessionId: agent.session_id });
+      // #634: checked before AND after the primitive (catch below): a file that disappears in
+      // between must not make a failure after the child existed look like "never started".
+      missingBefore = mode === "pty-stdin" && executableMissing(cmd, env.PATH, realCwd);
+      primitiveCalled = true;
       if (mode === "pty-stdin") {
         proc = await this.spawnPty(agent, args, env, realCwd);
       } else if (mode === "process-stream-json" || mode === "process") {
@@ -1337,6 +1404,13 @@ export class SessionManager {
       }
     } catch (err) {
       this.cleanupAgentMcpConfig(mcpConfigCwd, agent.id);
+      // #634: a caller may retry only what provably started no process. Everything before the
+      // primitive qualifies. The primitive's own error does not by itself: bun-pty reports the
+      // same "PTY spawn failed" when it fails after the child exists (e.g. cloning the master
+      // reader). It qualifies when the executable cannot be found, since then no child can exist.
+      if (!primitiveCalled || (missingBefore && executableMissing(cmd, env.PATH, realCwd))) {
+        markSpawnNotStarted(err);
+      }
       throw err;
     }
 
@@ -1826,12 +1900,17 @@ export class SessionManager {
       );
     }
     if (this.mcpSynth) {
-      Promise.resolve(this.mcpSynth.revoke(agentId)).catch((err) =>
-        (this.options.logger ?? console).warn(
-          `[bus-session] agent=${agentId} mcp identity revoke failed`,
-          err,
-        ),
-      );
+      const pending: Promise<void> = Promise.resolve(this.mcpSynth.revoke(agentId))
+        .catch((err) =>
+          (this.options.logger ?? console).warn(
+            `[bus-session] agent=${agentId} mcp identity revoke failed`,
+            err,
+          ),
+        )
+        .then(() => {
+          if (this.pendingRevokes.get(agentId) === pending) this.pendingRevokes.delete(agentId);
+        });
+      this.pendingRevokes.set(agentId, pending);
     }
   }
 

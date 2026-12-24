@@ -13,9 +13,10 @@ import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mountBusRuntime, type BusRuntimeHandle } from "../runtime-mount";
+import { spawnWithRetry } from "../deferred-spawn";
+import { AgentBatchSpawnError, mountBusRuntime, type BusRuntimeHandle } from "../runtime-mount";
 import type { BusCore } from "../core";
-import { SessionManager, type RestartOptions } from "../session-manager";
+import { markSpawnNotStarted, SessionManager, type RestartOptions } from "../session-manager";
 
 /* ────────────────────────────────────────────────────────────────────── */
 /* FakeBus — records start/stop + slash-handler installation.             */
@@ -609,6 +610,101 @@ describe("mountBusRuntime — deferred spawn (issue #165)", () => {
     await handle.stop();
     await expect(handle.spawnAgents()).rejects.toThrow(/stopped handle/);
     handle = null; // already stopped
+  });
+
+  it("a retried spawnAgents() brings the agent up when the failed batch started nothing (#634)", async () => {
+    const bus = createFakeBus();
+    // First attempt: the only agent fails before any process exists (marked like the
+    // real session manager marks it). Second attempt starts clean.
+    class NotStartedOnce extends FakeSessionManager {
+      private failed = false;
+      async spawnAgent(agent: AgentConfig, origin: BusOrigin): Promise<AgentProcess> {
+        if (!this.failed) {
+          this.failed = true;
+          const e = new Error("PTY spawn failed");
+          markSpawnNotStarted(e);
+          throw e;
+        }
+        return super.spawnAgent(agent, origin);
+      }
+    }
+    const sm = new NotStartedOnce();
+    handle = await mountBusRuntime({
+      bus,
+      sessionManager: sm,
+      agents: [cfg("only")],
+      deferSpawn: true,
+      logger: SILENT_LOGGER,
+    });
+    const h = handle;
+    const warns: string[] = [];
+    const r = await spawnWithRetry(() => h.spawnAgents(), {
+      delaysMs: [0],
+      sleep: async () => {},
+      warn: (l) => void warns.push(l),
+    });
+    expect(r.attempts).toBe(2);
+    expect(warns[0]).toContain('failed to spawn agent="only"');
+    expect(handle.spawnedAgentIds).toEqual(["only"]);
+    expect(bus.stopCalls()).toBe(0);
+  });
+
+  it("a failure after the process existed is not retried (#634)", async () => {
+    const bus = createFakeBus();
+    // FakeSessionManager throws an unmarked error, standing in for a spawn that failed after
+    // its process started (unrecorded ownership, persisted collision).
+    const sm = new FakeSessionManager({ failSpawnAtIndex: 0 });
+    handle = await mountBusRuntime({
+      bus,
+      sessionManager: sm,
+      agents: [cfg("only")],
+      deferSpawn: true,
+      logger: SILENT_LOGGER,
+    });
+    const h = handle;
+    let calls = 0;
+    await expect(
+      spawnWithRetry(
+        () => {
+          calls++;
+          return h.spawnAgents();
+        },
+        { delaysMs: [0, 0], sleep: async () => {}, warn: () => {} },
+      ),
+    ).rejects.toThrow(/failed to spawn agent="only"/);
+    expect(calls).toBe(1);
+  });
+
+  it("a failed batch that had to roll agents back is not retried (#634)", async () => {
+    const bus = createFakeBus();
+    // a spawns, b throws → a is stopped; its exit may not be confirmed, so no second attempt.
+    const sm = new FakeSessionManager({ failSpawnAtIndex: 1 });
+    handle = await mountBusRuntime({
+      bus,
+      sessionManager: sm,
+      agents: [cfg("a"), cfg("b")],
+      deferSpawn: true,
+      logger: SILENT_LOGGER,
+    });
+    const h = handle;
+    let calls = 0;
+    let caught: unknown;
+    try {
+      await spawnWithRetry(
+        () => {
+          calls++;
+          return h.spawnAgents();
+        },
+        { delaysMs: [0, 0], sleep: async () => {}, warn: () => {} },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(calls).toBe(1);
+    expect(caught).toBeInstanceOf(AgentBatchSpawnError);
+    expect((caught as AgentBatchSpawnError).rolledBack).toEqual(["a"]);
+    expect(sm.stopLog).toEqual(["a"]);
+    expect(handle.spawnedAgentIds).toEqual([]);
   });
 });
 
