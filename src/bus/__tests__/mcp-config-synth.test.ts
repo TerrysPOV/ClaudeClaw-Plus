@@ -28,6 +28,8 @@ import type { PtyIdentity } from "../../runner/pty-mcp-config-writer";
 import { configPathFor } from "../../runner/pty-mcp-config-writer";
 import {
   type BusMcpConfigSynthesizer,
+  executableMissing,
+  isSpawnNotStarted,
   SessionManager,
   synthesizeBusMcpConfig,
 } from "../session-manager";
@@ -265,5 +267,117 @@ describe("SessionManager spawn → synthesized --mcp-config in argv (issue #165)
     // appears in the revoked list rather than that it appears exactly
     // once.
     expect(revoked).toContain("a");
+  });
+});
+
+/* ───────────────────────────────────────────────────────────────────── */
+/* #634: what a deferred-spawn retry may rely on.                          */
+/* ───────────────────────────────────────────────────────────────────── */
+
+describe("SessionManager spawn failures a retry may rely on (#634)", () => {
+  let cwd: string;
+  let mgr: SessionManager;
+
+  beforeEach(() => {
+    cwd = mkdtempSync(join(tmpdir(), "ccaw-634-"));
+  });
+  afterEach(async () => {
+    try {
+      await mgr?.stop("a");
+    } catch {
+      /* ignore */
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("a missing executable fails as not started and leaves no identity file", async () => {
+    const { synth, revoked } = makeSynth();
+    mgr = new SessionManager({
+      commandOverride: join(cwd, "no-such-claude"),
+      sessionCollisionDetectMs: 0,
+    });
+    mgr.setMcpConfigSynthesizer(synth);
+    let caught: unknown;
+    try {
+      await mgr.spawnAgent(agentCfg("a", cwd, { supervision: "pty-stdin" }), "cli");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(isSpawnNotStarted(caught)).toBe(true);
+    expect(revoked).toEqual(["a"]);
+    expect(existsSync(configPathFor(cwd, "a"))).toBe(false);
+  });
+
+  it("a primitive failure with a resolvable executable is not marked (a child may exist)", async () => {
+    // bun-pty can throw "PTY spawn failed" after the child exists (cloning the master reader).
+    // Stand in for that: the executable resolves, the primitive throws anyway.
+    mgr = new SessionManager({ commandOverride: "/bin/sh", sessionCollisionDetectMs: 0 });
+    (mgr as unknown as { spawnPty: () => Promise<never> }).spawnPty = async () => {
+      throw new Error("PTY spawn failed");
+    };
+    let caught: unknown;
+    try {
+      await mgr.spawnAgent(agentCfg("a", cwd, { supervision: "pty-stdin" }), "cli");
+    } catch (err) {
+      caught = err;
+    }
+    expect((caught as Error).message).toBe("PTY spawn failed");
+    expect(isSpawnNotStarted(caught)).toBe(false);
+  });
+
+  it("the next spawn issues its identity only after the previous revoke settled", async () => {
+    const events: string[] = [];
+    let release: () => void = () => {};
+    const { synth } = makeSynth({
+      issue: (ptyId): PtyIdentity => {
+        events.push(`issue:${ptyId}`);
+        return { ptyId, issuedAt: 1, headers: { Authorization: "Bearer x" } };
+      },
+      revoke: (ptyId) => {
+        events.push(`revoke-start:${ptyId}`);
+        return new Promise<void>((r) => {
+          release = () => {
+            events.push(`revoke-done:${ptyId}`);
+            r();
+          };
+        });
+      },
+    });
+    const missing = join(cwd, "claude");
+    mgr = new SessionManager({ commandOverride: missing, sessionCollisionDetectMs: 0 });
+    mgr.setMcpConfigSynthesizer(synth);
+    await expect(
+      mgr.spawnAgent(agentCfg("a", cwd, { supervision: "pty-stdin" }), "cli"),
+    ).rejects.toThrow();
+    // The executable comes back; the second attempt must wait for the first revoke.
+    writeFileSync(missing, "#!/bin/sh\ncat >/dev/null\n", { mode: 0o755 });
+    chmodSync(missing, 0o755);
+    const second = mgr.spawnAgent(agentCfg("a", cwd, { supervision: "pty-stdin" }), "cli");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(events).toEqual(["issue:a", "revoke-start:a"]);
+    release();
+    await second;
+    expect(events).toEqual(["issue:a", "revoke-start:a", "revoke-done:a", "issue:a"]);
+  });
+});
+
+describe("executableMissing (#634)", () => {
+  it("checks an explicit path for an executable file, relative ones against the cwd", () => {
+    expect(executableMissing("/bin/sh", undefined, "/")).toBe(false);
+    expect(executableMissing("/nonexistent/claude", undefined, "/")).toBe(true);
+    expect(executableMissing("bin/sh", undefined, "/")).toBe(false);
+    expect(executableMissing("bin/no-such-634", undefined, "/")).toBe(true);
+  });
+  it("searches a bare name in the cwd, then on the child's PATH, then the daemon's", () => {
+    expect(executableMissing("sh", "/bin", "/")).toBe(false);
+    expect(executableMissing("no-such-binary-634", "/bin", "/")).toBe(true);
+    const dir = mkdtempSync(join(tmpdir(), "ccaw-634-cwd-"));
+    try {
+      writeFileSync(join(dir, "zz634"), "#!/bin/sh\n", { mode: 0o755 });
+      expect(executableMissing("zz634", "/nonexistent", dir)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
