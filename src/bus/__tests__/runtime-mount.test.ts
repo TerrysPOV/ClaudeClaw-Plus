@@ -13,6 +13,7 @@ import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnWithRetry } from "../deferred-spawn";
 import { mountBusRuntime, type BusRuntimeHandle } from "../runtime-mount";
 import type { BusCore } from "../core";
 import { SessionManager, type RestartOptions } from "../session-manager";
@@ -609,6 +610,31 @@ describe("mountBusRuntime — deferred spawn (issue #165)", () => {
     await handle.stop();
     await expect(handle.spawnAgents()).rejects.toThrow(/stopped handle/);
     handle = null; // already stopped
+  });
+
+  it("a retried spawnAgents() after a failed batch brings every agent up (#634)", async () => {
+    const bus = createFakeBus();
+    // First attempt: a spawns, b throws → a rolled back. Second attempt starts clean.
+    const sm = new FakeSessionManager({ failSpawnAtIndex: 1 });
+    handle = await mountBusRuntime({
+      bus,
+      sessionManager: sm,
+      agents: [cfg("a"), cfg("b")],
+      deferSpawn: true,
+      logger: SILENT_LOGGER,
+    });
+    const h = handle;
+    const warns: string[] = [];
+    const r = await spawnWithRetry(() => h.spawnAgents(), {
+      delaysMs: [0],
+      sleep: async () => {},
+      warn: (l) => void warns.push(l),
+    });
+    expect(r.attempts).toBe(2);
+    expect(warns[0]).toContain('failed to spawn agent="b"');
+    expect(sm.stopLog).toEqual(["a"]);
+    expect(handle.spawnedAgentIds).toEqual(["a", "b"]);
+    expect(bus.stopCalls()).toBe(0);
   });
 });
 
