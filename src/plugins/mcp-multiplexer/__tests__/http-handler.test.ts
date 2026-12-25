@@ -1187,6 +1187,72 @@ describe("McpHttpHandler — sibling paths of #636", () => {
     }
   });
 
+  it("a slow release still closes a bucket the released identity initialized in flight", async () => {
+    _resetIdentityStore();
+    const proc = new McpServerProcess("test", makeServerConfig());
+    await proc.start();
+    let releaseDrop: () => void = () => {};
+    const dropGate = new Promise<void>((resolve) => {
+      releaseDrop = resolve;
+    });
+    const persistence = {
+      record: async () => {},
+      touch: async () => {},
+      drop: async () => {
+        await dropGate;
+      },
+    } as unknown as import("../session-persistence.js").SessionPersistenceStore;
+    const handler = new McpHttpHandler({ serverName: "test", proc, persistence });
+    try {
+      const first = issueIdentity("suzy");
+      const auth = first.headers[AUTH_HEADER];
+      // A bucket with no session yet.
+      await handler.handle(
+        rpcRequest(
+          { jsonrpc: "2.0", id: 9, method: "tools/list", params: {} },
+          { [PTY_ID_HEADER]: "suzy", [AUTH_HEADER]: auth },
+        ),
+      );
+      expect(handler.health().bucket_keys as string[]).toEqual(["suzy"]);
+
+      // The old identity's initialize passes auth; just before it is handed to
+      // the transport, the identity is released (revoke first, as
+      // releaseIdentity does) and a replacement is issued that never talks to
+      // this server.
+      let releasing: Promise<void> = Promise.resolve();
+      const bridge = getMcpBridge();
+      const origAudit = bridge.audit.bind(bridge);
+      bridge.audit = (event: string, payload: Record<string, unknown>) => {
+        if (event === "multiplexer_invoke" && payload.rpc_method === "initialize") {
+          bridge.audit = origAudit;
+          revokeIdentity("suzy");
+          releasing = handler.releasePty("suzy");
+          issueIdentity("suzy");
+        }
+        origAudit(event, payload);
+      };
+      try {
+        const r = await handler.handle(
+          rpcRequest(initBody, { [PTY_ID_HEADER]: "suzy", [AUTH_HEADER]: auth }),
+        );
+        expect(r.status).toBe(200);
+      } finally {
+        bridge.audit = origAudit;
+      }
+
+      releaseDrop();
+      await releasing;
+
+      // The replacement was never served on that bucket: it is torn down, not kept for the released client.
+      expect(handler.health().bucket_keys as string[]).toEqual([]);
+    } finally {
+      releaseDrop();
+      await handler.stop();
+      await proc.stop();
+      _resetIdentityStore();
+    }
+  });
+
   it("a transport error on a recycled bucket does not evict its replacement", async () => {
     _resetIdentityStore();
     const proc = new McpServerProcess("test", makeServerConfig());
