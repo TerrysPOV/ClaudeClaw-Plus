@@ -41,6 +41,7 @@ import {
   getIdentity,
   PTY_ID_HEADER,
   PTY_TS_HEADER,
+  type PtyIdentity,
   verifyBearer,
 } from "./pty-identity.js";
 import type { SessionPersistenceStore } from "./session-persistence.js";
@@ -64,6 +65,13 @@ interface ServerBucket {
    * authenticated request for the key.
    */
   resumed?: boolean;
+  /**
+   * #636: the identity whose bearer last verified on a request dispatched to
+   * this bucket. `releasePty` keeps a bucket only when this is the identity
+   * live at that moment (a replacement that adopted it); a bucket last served
+   * by the released identity, or by nobody, is torn down.
+   */
+  servedBy?: PtyIdentity;
 }
 
 export interface McpHttpHandlerOpts {
@@ -549,6 +557,11 @@ export class McpHttpHandler {
       client_ts: tsNum,
     });
 
+    // #636: record which identity this request is served under. Checked
+    // here, with no await before the hand-off: a request of an identity
+    // revoked while it waited does not mark the bucket as its replacement's.
+    if (verifyBearer(ptyId, bearer)) bucket.servedBy = getIdentity(ptyId);
+
     // Hand off to the SDK transport. It will read the body, dispatch
     // to the registered handlers on the SDK Server, and return a
     // Web-Standard Response with framing.
@@ -557,12 +570,18 @@ export class McpHttpHandler {
     } catch (err) {
       // Ensure the bucket is torn down if the transport itself errored;
       // future calls will lazily reinitialise.
-      this.buckets.delete(bucketKey);
-      // Drop the persisted record so we don't replay a known-broken
-      // sessionId on next daemon start. The new bucket created on next
-      // request will record afresh with a new UUID.
-      if (this.persistence && !this.stateless) {
-        this.persistence.drop(this.serverName, bucketKey).catch(() => {});
+      // #636: only if the map still holds THIS bucket. A reinitialize can
+      // have recycled it and installed a replacement under the same key
+      // while this request was in flight; evicting by key would drop the
+      // replacement (never closed) and its persisted record.
+      if (this.buckets.get(bucketKey) === bucket) {
+        this.buckets.delete(bucketKey);
+        // Drop the persisted record so we don't replay a known-broken
+        // sessionId on next daemon start. The new bucket created on next
+        // request will record afresh with a new UUID.
+        if (this.persistence && !this.stateless) {
+          this.persistence.drop(this.serverName, bucketKey).catch(() => {});
+        }
       }
       try {
         await bucket.transport.close();
@@ -601,11 +620,26 @@ export class McpHttpHandler {
     // Drop the persisted record FIRST so that even if the bucket's
     // already gone (race with transport_error path) the disk state is
     // still cleaned up.
+    //
+    // #636: capture the bucket BEFORE the drop. A new identity for the same
+    // ptyId can reach this key while the drop is pending, and a lookup after
+    // the await would then close what the new client is using. Two ways it
+    // gets there: its `initialize` recycles an initialized bucket and
+    // installs a fresh one, or it adopts a bucket that never saw an
+    // `initialize`. So tear down only the bucket captured here, only if the
+    // map still holds it, and not if it was adopted: last served under an
+    // identity issued after this release began (a replacement). A request of
+    // the released identity still in flight does not count — its bearer no
+    // longer verifies at dispatch. A bucket that left the map meanwhile was
+    // closed by whoever removed it.
+    const bucket = this.buckets.get(ptyId);
+    const identityAtRelease = getIdentity(ptyId);
     if (this.persistence) {
       await this.persistence.drop(this.serverName, ptyId).catch(() => {});
     }
-    const bucket = this.buckets.get(ptyId);
-    if (!bucket) return;
+    if (!bucket || this.buckets.get(ptyId) !== bucket) return;
+    const live = getIdentity(ptyId);
+    if (live !== undefined && live !== identityAtRelease && bucket.servedBy === live) return;
     this.buckets.delete(ptyId);
     try {
       await bucket.transport.close();
