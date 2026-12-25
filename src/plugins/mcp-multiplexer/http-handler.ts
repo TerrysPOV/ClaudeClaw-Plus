@@ -601,11 +601,18 @@ export class McpHttpHandler {
     // Drop the persisted record FIRST so that even if the bucket's
     // already gone (race with transport_error path) the disk state is
     // still cleaned up.
+    //
+    // #636: capture the bucket BEFORE the drop. A new identity for the same
+    // ptyId can open its own bucket while the drop is pending (the stale one
+    // is recycled on its `initialize`), and a lookup after the await would
+    // then close the replacement. Only the bucket this identity owned is
+    // torn down, and only if the map still holds it: a bucket that left the
+    // map meanwhile was closed by whoever removed it.
+    const bucket = this.buckets.get(ptyId);
     if (this.persistence) {
       await this.persistence.drop(this.serverName, ptyId).catch(() => {});
     }
-    const bucket = this.buckets.get(ptyId);
-    if (!bucket) return;
+    if (!bucket || this.buckets.get(ptyId) !== bucket) return;
     this.buckets.delete(ptyId);
     try {
       await bucket.transport.close();

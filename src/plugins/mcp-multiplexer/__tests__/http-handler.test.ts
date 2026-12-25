@@ -1027,3 +1027,83 @@ describe("McpHttpHandler — a bucket orphaned by a mid-request release", () => 
     expect(await handler!.sweepOrphanedBuckets()).toBe(0);
   });
 });
+
+describe("McpHttpHandler — releasePty vs a replacement bucket (#636)", () => {
+  it("a slow persistence drop does not close the bucket a new identity opened meanwhile", async () => {
+    _resetIdentityStore();
+    const proc = new McpServerProcess("test", makeServerConfig());
+    await proc.start();
+    let releaseDrop: () => void = () => {};
+    const dropGate = new Promise<void>((resolve) => {
+      releaseDrop = resolve;
+    });
+    let dropCalls = 0;
+    const persistence = {
+      record: async () => {},
+      touch: async () => {},
+      drop: async () => {
+        dropCalls++;
+        await dropGate;
+      },
+    } as unknown as import("../session-persistence.js").SessionPersistenceStore;
+    const handler = new McpHttpHandler({ serverName: "test", proc, persistence });
+    const init = (auth: string) =>
+      handler.handle(
+        rpcRequest(
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2024-11-05",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1.0" },
+            },
+          },
+          { [PTY_ID_HEADER]: "suzy", [AUTH_HEADER]: auth },
+        ),
+      );
+    try {
+      const first = issueIdentity("suzy");
+      const r1 = await init(first.headers[AUTH_HEADER]);
+      expect(r1.status).toBe(200);
+      const firstSession = r1.headers.get("mcp-session-id");
+
+      // The old identity is torn down; its persisted record drop is slow.
+      const releasing = handler.releasePty("suzy");
+      await Promise.resolve();
+      expect(dropCalls).toBe(1);
+
+      // Meanwhile the replacement identity for the same ptyId opens its own bucket.
+      revokeIdentity("suzy");
+      const second = issueIdentity("suzy");
+      const r2 = await init(second.headers[AUTH_HEADER]);
+      expect(r2.status).toBe(200);
+      const secondSession = r2.headers.get("mcp-session-id");
+      expect(secondSession).not.toBe(firstSession);
+
+      releaseDrop();
+      await releasing;
+
+      // The replacement's bucket is still there, and still serves its session.
+      expect(handler.health().bucket_keys as string[]).toEqual(["suzy"]);
+      const r3 = await handler.handle(
+        rpcRequest(
+          { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+          {
+            [PTY_ID_HEADER]: "suzy",
+            [AUTH_HEADER]: second.headers[AUTH_HEADER],
+            "mcp-session-id": secondSession ?? "",
+            "mcp-protocol-version": "2024-11-05",
+          },
+        ),
+      );
+      expect(r3.status).toBe(200);
+    } finally {
+      releaseDrop();
+      await handler.stop();
+      await proc.stop();
+      _resetIdentityStore();
+    }
+  });
+});
