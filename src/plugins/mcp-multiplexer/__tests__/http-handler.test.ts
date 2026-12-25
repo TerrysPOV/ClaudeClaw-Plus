@@ -1107,3 +1107,145 @@ describe("McpHttpHandler — releasePty vs a replacement bucket (#636)", () => {
     }
   });
 });
+
+describe("McpHttpHandler — sibling paths of #636", () => {
+  const initBody = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0" },
+    },
+  };
+  const sessionHeaders = (auth: string, session: string) => ({
+    [PTY_ID_HEADER]: "suzy",
+    [AUTH_HEADER]: auth,
+    "mcp-session-id": session,
+    "mcp-protocol-version": "2024-11-05",
+  });
+
+  it("a slow release does not close a never-initialized bucket the new identity adopted", async () => {
+    _resetIdentityStore();
+    const proc = new McpServerProcess("test", makeServerConfig());
+    await proc.start();
+    let releaseDrop: () => void = () => {};
+    const dropGate = new Promise<void>((resolve) => {
+      releaseDrop = resolve;
+    });
+    const persistence = {
+      record: async () => {},
+      touch: async () => {},
+      drop: async () => {
+        await dropGate;
+      },
+    } as unknown as import("../session-persistence.js").SessionPersistenceStore;
+    const handler = new McpHttpHandler({ serverName: "test", proc, persistence });
+    try {
+      // The old identity's first request is not an initialize: its bucket
+      // exists but has no session, so the new client's initialize adopts it
+      // instead of recycling it.
+      const first = issueIdentity("suzy");
+      await handler.handle(
+        rpcRequest(
+          { jsonrpc: "2.0", id: 9, method: "tools/list", params: {} },
+          { [PTY_ID_HEADER]: "suzy", [AUTH_HEADER]: first.headers[AUTH_HEADER] },
+        ),
+      );
+      expect(handler.health().bucket_keys as string[]).toEqual(["suzy"]);
+
+      revokeIdentity("suzy");
+      const releasing = handler.releasePty("suzy");
+      const second = issueIdentity("suzy");
+      const r1 = await handler.handle(
+        rpcRequest(initBody, {
+          [PTY_ID_HEADER]: "suzy",
+          [AUTH_HEADER]: second.headers[AUTH_HEADER],
+        }),
+      );
+      expect(r1.status).toBe(200);
+      const session = r1.headers.get("mcp-session-id") ?? "";
+      expect(session).not.toBe("");
+
+      releaseDrop();
+      await releasing;
+
+      expect(handler.health().bucket_keys as string[]).toEqual(["suzy"]);
+      const r2 = await handler.handle(
+        rpcRequest(
+          { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+          sessionHeaders(second.headers[AUTH_HEADER], session),
+        ),
+      );
+      expect(r2.status).toBe(200);
+    } finally {
+      releaseDrop();
+      await handler.stop();
+      await proc.stop();
+      _resetIdentityStore();
+    }
+  });
+
+  it("a transport error on a recycled bucket does not evict its replacement", async () => {
+    _resetIdentityStore();
+    const proc = new McpServerProcess("test", makeServerConfig());
+    await proc.start();
+    const drops: string[] = [];
+    const persistence = {
+      record: async () => {},
+      touch: async () => {},
+      drop: async (_server: string, ptyId: string) => {
+        drops.push(ptyId);
+      },
+    } as unknown as import("../session-persistence.js").SessionPersistenceStore;
+    const handler = new McpHttpHandler({ serverName: "test", proc, persistence });
+    let failInFlight: () => void = () => {};
+    try {
+      const id = issueIdentity("suzy");
+      const auth = id.headers[AUTH_HEADER];
+      const r1 = await handler.handle(
+        rpcRequest(initBody, { [PTY_ID_HEADER]: "suzy", [AUTH_HEADER]: auth }),
+      );
+      const s1 = r1.headers.get("mcp-session-id") ?? "";
+      const buckets = (
+        handler as unknown as { buckets: Map<string, { transport: { handleRequest: unknown } }> }
+      ).buckets;
+      const b1 = buckets.get("suzy");
+      if (!b1) throw new Error("expected a bucket for suzy");
+      const gate = new Promise<void>((resolve) => {
+        failInFlight = resolve;
+      });
+      b1.transport.handleRequest = async () => {
+        await gate;
+        throw new Error("transport failed");
+      };
+      // A request is in flight on the first bucket...
+      const inFlight = handler.handle(
+        rpcRequest(
+          { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+          sessionHeaders(auth, s1),
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // ...when a fresh initialize recycles it and installs a replacement.
+      const r2 = await handler.handle(
+        rpcRequest(initBody, { [PTY_ID_HEADER]: "suzy", [AUTH_HEADER]: auth }),
+      );
+      expect(r2.status).toBe(200);
+      const b2 = buckets.get("suzy");
+      expect(b2).not.toBe(b1);
+
+      failInFlight();
+      expect((await inFlight).status).toBe(500);
+
+      expect(buckets.get("suzy")).toBe(b2);
+      expect(drops).toEqual([]);
+    } finally {
+      failInFlight();
+      await handler.stop();
+      await proc.stop();
+      _resetIdentityStore();
+    }
+  });
+});

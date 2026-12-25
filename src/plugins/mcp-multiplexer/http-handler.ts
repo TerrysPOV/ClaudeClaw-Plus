@@ -557,12 +557,18 @@ export class McpHttpHandler {
     } catch (err) {
       // Ensure the bucket is torn down if the transport itself errored;
       // future calls will lazily reinitialise.
-      this.buckets.delete(bucketKey);
-      // Drop the persisted record so we don't replay a known-broken
-      // sessionId on next daemon start. The new bucket created on next
-      // request will record afresh with a new UUID.
-      if (this.persistence && !this.stateless) {
-        this.persistence.drop(this.serverName, bucketKey).catch(() => {});
+      // #636: only if the map still holds THIS bucket. A reinitialize can
+      // have recycled it and installed a replacement under the same key
+      // while this request was in flight; evicting by key would drop the
+      // replacement (never closed) and its persisted record.
+      if (this.buckets.get(bucketKey) === bucket) {
+        this.buckets.delete(bucketKey);
+        // Drop the persisted record so we don't replay a known-broken
+        // sessionId on next daemon start. The new bucket created on next
+        // request will record afresh with a new UUID.
+        if (this.persistence && !this.stateless) {
+          this.persistence.drop(this.serverName, bucketKey).catch(() => {});
+        }
       }
       try {
         await bucket.transport.close();
@@ -602,17 +608,22 @@ export class McpHttpHandler {
     // already gone (race with transport_error path) the disk state is
     // still cleaned up.
     //
-    // #636: capture the bucket BEFORE the drop. A new identity for the same
-    // ptyId can open its own bucket while the drop is pending (the stale one
-    // is recycled on its `initialize`), and a lookup after the await would
-    // then close the replacement. Only the bucket this identity owned is
-    // torn down, and only if the map still holds it: a bucket that left the
-    // map meanwhile was closed by whoever removed it.
+    // #636: capture the bucket (and its session) BEFORE the drop. A new
+    // identity for the same ptyId can reach this key while the drop is
+    // pending, and a lookup after the await would then close what the new
+    // client is using. Two ways it gets there: its `initialize` recycles an
+    // initialized bucket and installs a fresh one, or it adopts a bucket that
+    // never saw an `initialize` and initializes it. So tear down only the
+    // bucket captured here, only if the map still holds it, and only if its
+    // session is unchanged. A bucket that left the map meanwhile was closed
+    // by whoever removed it.
     const bucket = this.buckets.get(ptyId);
+    const sessionAtRelease = bucket?.transport.sessionId;
     if (this.persistence) {
       await this.persistence.drop(this.serverName, ptyId).catch(() => {});
     }
     if (!bucket || this.buckets.get(ptyId) !== bucket) return;
+    if (bucket.transport.sessionId !== sessionAtRelease) return;
     this.buckets.delete(ptyId);
     try {
       await bucket.transport.close();
