@@ -9,15 +9,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readPidIdentity } from "../runner/pty-proc-identity";
 import { PtyExitUnconfirmedError, spawnPty } from "../runner/pty-process";
-
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-};
+import { isRunning } from "../runner/pty-test-liveness";
 
 const spawned: number[] = [];
 afterEach(() => {
@@ -66,13 +58,13 @@ describe("PtyProcess.dispose — real child that ignores SIGTERM and SIGHUP", ()
     // Fault (b) (site: `_confirmGoneByPid`, no direct SIGKILL): the shell never dies, so
     // dispose() rejects with PtyExitUnconfirmedError at the cap instead of resolving.
     const { proc, grandchild } = await spawnStubborn({ _exitGraceMs: 300, _exitCapMs: 1500 });
-    expect(alive(proc.pid)).toBe(true);
-    expect(alive(grandchild)).toBe(true);
+    expect(isRunning(proc.pid)).toBe(true);
+    expect(isRunning(grandchild)).toBe(true);
 
     await proc.dispose();
 
-    expect(alive(proc.pid)).toBe(false);
-    expect(alive(grandchild)).toBe(false);
+    expect(isRunning(proc.pid)).toBe(false);
+    expect(isRunning(grandchild)).toBe(false);
     expect(proc.isAlive()).toBe(false);
   });
 
@@ -81,7 +73,7 @@ describe("PtyProcess.dispose — real child that ignores SIGTERM and SIGHUP", ()
     const first = proc.dispose();
     const second = proc.dispose();
     await Promise.all([first, second]);
-    expect(alive(proc.pid)).toBe(false);
+    expect(isRunning(proc.pid)).toBe(false);
   });
 
   test("a pid the OS will not let us signal (EPERM) is reported, not assumed dead", async () => {

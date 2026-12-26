@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PtyExitUnconfirmedError, type PtyProcessOptions, spawnPty } from "./pty-process.js";
 import { processStartMs, readPidIdentity } from "./pty-proc-identity.js";
+import { isRunning } from "./pty-test-liveness.js";
 import { withPlatformAsync } from "./pty-test-platform.js";
 
 /**
@@ -29,15 +30,6 @@ afterEach(() => {
   }
   rmSync(dir, { recursive: true, force: true });
 });
-
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
 
 async function until(condition: () => boolean, ms = 5000): Promise<void> {
   for (const start = Date.now(); !condition(); ) {
@@ -120,14 +112,14 @@ describe("retiring a PTY child", () => {
       _exitGraceMs: 4000,
       _exitCapMs: 6000,
     });
-    expect(alive(child.pid)).toBe(true);
-    expect(alive(bg)).toBe(true);
+    expect(isRunning(child.pid)).toBe(true);
+    expect(isRunning(bg)).toBe(true);
     const started = Date.now();
     await child.dispose();
     // Went red (the sleep still alive) with the group signal sent to the leader only, or the
     // wait for the group dropped.
-    expect(alive(child.pid)).toBe(false);
-    expect(alive(bg)).toBe(false);
+    expect(isRunning(child.pid)).toBe(false);
+    expect(isRunning(bg)).toBe(false);
     // Went red at ~4.4 s with the SIGTERM removed: SIGKILL, after the grace, was doing the work.
     expect(Date.now() - started).toBeLessThan(2000);
   });
@@ -143,8 +135,8 @@ describe("retiring a PTY child", () => {
     const started = Date.now();
     await child.dispose();
     // Went red (the sleep still alive) with the SIGKILL escalation removed.
-    expect(alive(bg)).toBe(false);
-    expect(alive(child.pid)).toBe(false);
+    expect(isRunning(bg)).toBe(false);
+    expect(isRunning(child.pid)).toBe(false);
     // The SIGTERM grace was spent before SIGKILL went out.
     expect(Date.now() - started).toBeGreaterThanOrEqual(250);
   });
@@ -155,7 +147,7 @@ describe("retiring a PTY child", () => {
     // The leader is gone and its background child may not be yet: since #606 the exit itself
     // starts the sweep (the next test), and this dispose joins it.
     await child.dispose();
-    expect(alive(bg)).toBe(false);
+    expect(isRunning(bg)).toBe(false);
   });
 
   it("retires the group of a leader that died on its own while idle, without waiting for a dispose (#606)", async () => {
@@ -168,10 +160,10 @@ describe("retiring a PTY child", () => {
       { _exitGraceMs: 300, _exitCapMs: 3300 },
     );
     await learnThenExit(child);
-    await until(() => !alive(bg), 3000);
+    await until(() => !isRunning(bg), 3000);
     // The dispose that comes later (the next turn's respawn, /kill, shutdown) joins it.
     await child.dispose();
-    expect(alive(bg)).toBe(false);
+    expect(isRunning(bg)).toBe(false);
   });
 
   it("Linux: signals the group, not the bare pid, of a child that exited on its own with no start time recorded, during the dispose that follows", async () => {
@@ -327,7 +319,7 @@ describe("retirement and the recorded identity", () => {
     reused = true; // the pid "now" belongs to another process
     await child.dispose();
     expect(sent).toEqual([]);
-    expect(alive(bg)).toBe(true); // nothing signalled it; cleaned up in afterEach
+    expect(isRunning(bg)).toBe(true); // nothing signalled it; cleaned up in afterEach
   });
 
   it("hands the survivor hook the start time recorded at spawn", async () => {

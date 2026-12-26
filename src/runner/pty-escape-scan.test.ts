@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findEscapees, terminateEscapees } from "./pty-escape-scan.js";
 import { type PtyProcessOptions, spawnPty } from "./pty-process.js";
+import { isRunning } from "./pty-test-liveness.js";
 import { withPlatformAsync } from "./pty-test-platform.js";
 
 /**
@@ -398,14 +399,6 @@ describe.skipIf(process.platform !== "linux")("a descendant that calls setsid() 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const alive = (pid: number): boolean => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "EPERM";
-    }
-  };
   async function until(condition: () => boolean, ms = 5000): Promise<void> {
     for (const start = Date.now(); !condition(); ) {
       if (Date.now() - start > ms) throw new Error("condition not met in time");
@@ -449,14 +442,14 @@ describe.skipIf(process.platform !== "linux")("a descendant that calls setsid() 
       reapEscapees: async (leader) =>
         terminateEscapees({ root, cwds: [], leaderStartMs: leader.startMs }),
     });
-    expect(alive(escapee)).toBe(true);
+    expect(isRunning(escapee)).toBe(true);
     await child.dispose();
-    expect(alive(escapee)).toBe(false);
+    expect(isRunning(escapee)).toBe(false);
   });
 
   it("twin: with the scan switched off it survives the group kill (so the test above can fail)", async () => {
     const { child, escapee } = await spawnEscaping({});
     await child.dispose();
-    expect(alive(escapee)).toBe(true); // killed in afterEach
+    expect(isRunning(escapee)).toBe(true); // killed in afterEach
   });
 });
