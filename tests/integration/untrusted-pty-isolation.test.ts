@@ -434,7 +434,9 @@ describe.skipIf(!disposableCI)("untrusted interactive PTY isolation — disposab
     // without it a red run says "apiError=1" and never says which error.
     diagnostics = `files=${files.length}; records=${JSON.stringify(kinds)}; synthetic=${synthetic}; apiError=${apiErrors}; stop=${JSON.stringify([...stops])}; blocks=${JSON.stringify([...blocks])}`;
     if (cliErrorText !== "")
-      diagnostics += `; cliErrorText=${JSON.stringify(stderrExcerpt(cliErrorText, 300))}`;
+      // An API error can quote the request, and the prompts carry the planted canaries:
+      // mask every canary-shaped word before printing.
+      diagnostics += `; cliErrorText=${JSON.stringify(stderrExcerpt(cliErrorText.replace(/\b[A-Z0-9_]*CANARY[A-Za-z0-9_]*/g, "[canary]"), 300))}`;
   }
 
   async function collectEvidence(): Promise<void> {
