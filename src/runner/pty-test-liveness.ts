@@ -8,7 +8,8 @@ import { readFileSync } from "node:fs";
  * was reparented to the nearest subreaper (init, a service manager, a CI runner's shell), which
  * reaps it when it gets to it, late on a loaded machine or never under one that does not reap.
  * Until then `kill(pid, 0)` still succeeds on the zombie, so existence alone reads a dead process
- * as alive. A zombie counts as exited here.
+ * as alive. A zombie (`Z`, or `X` while it is being reaped) counts as exited here, as it does in
+ * `procLiveMembers`.
  */
 export function isRunning(pid: number): boolean {
   try {
@@ -16,28 +17,39 @@ export function isRunning(pid: number): boolean {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EPERM") return false; // no such pid
   }
-  return processState(pid) !== "Z";
+  const state = processState(pid);
+  if (state === "gone") return false; // reaped between the two looks
+  return state !== "Z" && state !== "X"; // unreadable (`null`): it exists, so count it running
 }
 
-/** The one-letter state of `pid` (`R`, `S`, `Z`…), or `null` when it cannot be read (gone). */
+/**
+ * The one-letter state of `pid` (`R`, `S`, `Z`…), `"gone"` once no process has the pid, or `null`
+ * when it exists but its state cannot be read.
+ */
 function processState(pid: number): string | null {
   if (process.platform === "linux") {
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
       // Field 3, after the parenthesised command name (which may itself contain ") ").
       return stat.charAt(stat.lastIndexOf(")") + 2) || null;
-    } catch {
-      return null;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "ENOENT" || code === "ESRCH" ? "gone" : null;
     }
   }
   try {
-    return (
-      execFileSync("ps", ["-o", "stat=", "-p", String(pid)])
-        .toString()
-        .trim()
-        .charAt(0) || null
-    );
+    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)])
+      .toString()
+      .trim()
+      .charAt(0);
+    return state || "gone";
   } catch {
-    return null;
+    // `ps -p` exits 1 when no process has the pid; anything else leaves it unknown.
+    try {
+      process.kill(pid, 0);
+      return null;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM" ? null : "gone";
+    }
   }
 }
