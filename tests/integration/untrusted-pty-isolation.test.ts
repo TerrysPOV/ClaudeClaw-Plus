@@ -28,6 +28,7 @@ import {
   sanitizePtyPromptText,
   type PtyProcess,
   type PtyProcessOptions,
+  UNTRUSTED_REPL_DISPLAY_ARGS,
 } from "../../src/runner/pty-process.js";
 import {
   setPromptPrepareForTests,
@@ -506,7 +507,9 @@ describe.skipIf(!disposableCI)("untrusted interactive PTY isolation — disposab
   }
 
   function plainInteractive(): void {
-    mutateArgs = () => ["--model", "haiku"];
+    // The display args stay: without them a seasonal animation keeps the screen from settling,
+    // and the control would fail on readiness, not on discovery. They carry no isolation flag.
+    mutateArgs = () => ["--model", "haiku", ...UNTRUSTED_REPL_DISPLAY_ARGS];
   }
 
   function mergeUserSettings(patch: Record<string, unknown>): void {
