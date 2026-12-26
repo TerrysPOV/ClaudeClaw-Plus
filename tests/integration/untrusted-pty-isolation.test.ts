@@ -43,6 +43,7 @@ import {
 } from "../../src/runner/pty-supervisor.js";
 import * as cleanup from "../../src/oneshot/pty-cleanup.js";
 import { withPrintRuntime } from "../../src/oneshot/print.js";
+import { stderrExcerpt } from "../../src/oneshot/redact.js";
 import { engines } from "../../src/oneshot/registry.js";
 import {
   actionWord,
@@ -383,6 +384,7 @@ describe.skipIf(!disposableCI)("untrusted interactive PTY isolation — disposab
     const blocks = new Set<string>();
     let synthetic = 0;
     let apiErrors = 0;
+    let cliErrorText = "";
     let sawPrompt = false;
     for (const file of files) {
       const contents = readFileSync(file, "utf8");
@@ -412,8 +414,12 @@ describe.skipIf(!disposableCI)("untrusted interactive PTY isolation — disposab
             assistantEntries++;
           for (const block of record.message.content) {
             blocks.add(fixedWord(block.type, BLOCK_TYPES));
-            if (block.type === "text" && typeof block.text === "string")
+            if (block.type === "text" && typeof block.text === "string") {
               assistantReply += block.text;
+              // The CLI's own words for an API-error / synthetic record (not model output).
+              if (record.isApiErrorMessage || record.message?.model === "<synthetic>")
+                cliErrorText += block.text;
+            }
           }
         } catch {
           /* A partial trailing line supplies no evidence. */
@@ -423,8 +429,12 @@ describe.skipIf(!disposableCI)("untrusted interactive PTY isolation — disposab
     apiErrorCount = apiErrors;
     syntheticCount = synthetic;
     promptSeen = sawPrompt;
-    // Type names, counts and stop reasons only; never transcript content.
+    // Type names, counts and stop reasons; never model output. The one exception is the
+    // CLI's own text on an API-error / synthetic record, bounded and credential-masked:
+    // without it a red run says "apiError=1" and never says which error.
     diagnostics = `files=${files.length}; records=${JSON.stringify(kinds)}; synthetic=${synthetic}; apiError=${apiErrors}; stop=${JSON.stringify([...stops])}; blocks=${JSON.stringify([...blocks])}`;
+    if (cliErrorText !== "")
+      diagnostics += `; cliErrorText=${JSON.stringify(stderrExcerpt(cliErrorText, 300))}`;
   }
 
   async function collectEvidence(): Promise<void> {
