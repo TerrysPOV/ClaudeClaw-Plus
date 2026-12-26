@@ -601,6 +601,19 @@ interface ReplReadyVerdict {
 const UNTRUSTED_REPL_READY_MS = 20_000;
 
 /**
+ * Display-only settings for an untrusted interactive spawn, passed as inline `--settings` (flag
+ * settings are read even with `--setting-sources ""`). Reduced motion turns off the CLI's
+ * animations, such as the seasonal snowfall drawn over the welcome screen: that repaints the
+ * screen several times a second for as long as the season lasts, so the ready gate never sees
+ * the quiet window and every call fails `not-ready:screen-not-settled`. Nothing here touches
+ * tools, permissions, MCP, hooks or memory.
+ */
+export const UNTRUSTED_REPL_DISPLAY_ARGS = [
+  "--settings",
+  JSON.stringify({ prefersReducedMotion: true }),
+] as const;
+
+/**
  * Boot screens that are not a usable REPL: a login or onboarding menu, a trust dialog, or the
  * REPL's own "Not logged in" status (the footer is painted in that state too, so it alone
  * proves nothing). Matched on the ANSI-stripped screen with gaps allowed, because the
@@ -730,6 +743,7 @@ function buildClaudeArgs(opts: PtyProcessOptions): string[] {
     if (model) args.push("--model", model);
     // Same flag the print engine passes for `req.system`; not print-only.
     if (opts.systemPrompt) args.push("--system-prompt", opts.systemPrompt);
+    args.push(...UNTRUSTED_REPL_DISPLAY_ARGS);
     args.push(...untrustedInteractiveArgs());
     return args;
   }
