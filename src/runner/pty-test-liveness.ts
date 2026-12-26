@@ -12,13 +12,15 @@ import { readFileSync } from "node:fs";
  * `procLiveMembers`.
  */
 export function isRunning(pid: number): boolean {
+  let foreign = false;
   try {
     process.kill(pid, 0);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EPERM") return false; // no such pid
+    foreign = true; // another user's: `/proc` may hide it (hidepid) while it runs
   }
   const state = processState(pid);
-  if (state === "gone") return false; // reaped between the two looks
+  if (state === "gone") return foreign; // ours: reaped between the two looks
   return state !== "Z" && state !== "X"; // unreadable (`null`): it exists, so count it running
 }
 
