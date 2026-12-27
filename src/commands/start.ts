@@ -1332,13 +1332,20 @@ export async function start(args: string[] = []) {
         console.warn(`[${ts()}] architecture doc write failed:`, docErr);
       }
     } catch (spawnErr) {
-      console.error(
-        `[${ts()}] Bus runtime: deferred agent spawn failed — tearing down and falling back to legacy command surfaces`,
-        spawnErr,
-      );
-      // #634: stderr alone is easy to miss (it often goes to another file);
-      // say it on stdout too, next to the startup banner.
-      console.log(`[${ts()}] ${legacyFallbackNotice(spawnErr)}`);
+      // #636: a shutdown that lands during the deferred spawn ends it with an error too. That is
+      // not a failed boot: tear down the same way, but no fallback notice and no legacy surfaces.
+      const stopping = shutdownCtl.requested;
+      if (stopping) {
+        console.log(`[${ts()}] Bus runtime: deferred agent spawn cut short by shutdown`, spawnErr);
+      } else {
+        console.error(
+          `[${ts()}] Bus runtime: deferred agent spawn failed — tearing down and falling back to legacy command surfaces`,
+          spawnErr,
+        );
+        // #634: stderr alone is easy to miss (it often goes to another file);
+        // say it on stdout too, next to the startup banner.
+        console.log(`[${ts()}] ${legacyFallbackNotice(spawnErr)}`);
+      }
       // #294: tear down the kanban subscriber alongside the bus on rollback.
       // Inside this catch, `kanbanTracker` narrows to `never` purely as a tsc
       // error-recovery artifact cascading from the pre-existing type errors
@@ -1370,12 +1377,20 @@ export async function start(args: string[] = []) {
       } catch {
         /* best-effort */
       }
-      // Re-engage the legacy adapters that were skipped at the gate above.
-      await initTelegram(currentSettings.telegram.token, currentSettings.telegram.receiveEnabled);
-      await initDiscord(currentSettings.discord.token);
-      await initSlack(currentSettings.slack.botToken, currentSettings.slack.appToken);
+      // Re-engage the legacy adapters that were skipped at the gate above — not while the daemon
+      // is shutting down: its teardown already ran and would not stop them.
+      if (!stopping) {
+        await initTelegram(currentSettings.telegram.token, currentSettings.telegram.receiveEnabled);
+        await initDiscord(currentSettings.discord.token);
+        await initSlack(currentSettings.slack.botToken, currentSettings.slack.appToken);
+      }
     }
   }
+
+  // #636: a shutdown landed during the deferred spawn. Its teardown already ran, so nothing past
+  // this point (mcp-proxy, web server, timers, hot-reload of the legacy adapters) would be stopped
+  // before exit: start none of it.
+  if (shutdownCtl.requested) return;
 
   // Start mcp-proxy plugin only when a config file is present — avoids opening
   // an HTTP gateway on deployments that don't use external MCP plugins.

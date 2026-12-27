@@ -612,6 +612,75 @@ describe("mountBusRuntime — deferred spawn (issue #165)", () => {
     handle = null; // already stopped
   });
 
+  it("stop() during an in-flight deferred spawn stops the agent it registers, and spawns no more (#636)", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    class GatedSessionManager extends FakeSessionManager {
+      async spawnAgent(agent: AgentConfig, origin: BusOrigin): Promise<AgentProcess> {
+        // The first spawn is still inside spawnAgent when the shutdown starts.
+        if (agent.id === "a") await gate;
+        return super.spawnAgent(agent, origin);
+      }
+    }
+    const bus = createFakeBus();
+    const sm = new GatedSessionManager();
+    const h = await mountBusRuntime({
+      bus,
+      sessionManager: sm,
+      agents: [cfg("a"), cfg("b")],
+      deferSpawn: true,
+      logger: SILENT_LOGGER,
+    });
+    const spawning = h.spawnAgents();
+    spawning.catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    const stopping = h.stop();
+    await new Promise((r) => setTimeout(r, 10));
+    // stop() waits for the batch before it sweeps and closes the bus.
+    expect(bus.stopCalls()).toBe(0);
+    release();
+    await stopping;
+    await expect(spawning).rejects.toThrow(/stopped mid-batch/);
+    expect(sm.spawnLog.map((r) => r.config.id)).toEqual(["a"]);
+    expect(sm.stopLog).toEqual(["a"]);
+    expect(h.spawnedAgentIds).toEqual([]);
+    expect(bus.stopCalls()).toBe(1);
+  });
+
+  it("a one-agent deferred spawn cut short by stop() rejects instead of resolving (#636)", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    class GatedSessionManager extends FakeSessionManager {
+      async spawnAgent(agent: AgentConfig, origin: BusOrigin): Promise<AgentProcess> {
+        await gate;
+        return super.spawnAgent(agent, origin);
+      }
+    }
+    const bus = createFakeBus();
+    const sm = new GatedSessionManager();
+    const h = await mountBusRuntime({
+      bus,
+      sessionManager: sm,
+      agents: [cfg("solo")],
+      deferSpawn: true,
+      logger: SILENT_LOGGER,
+    });
+    const spawning = h.spawnAgents();
+    spawning.catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    const stopping = h.stop();
+    release();
+    await stopping;
+    // The caller must not go on wiring adapters onto a handle that is stopping.
+    await expect(spawning).rejects.toThrow(/stopped mid-batch/);
+    expect(sm.stopLog).toEqual(["solo"]);
+    expect(h.spawnedAgentIds).toEqual([]);
+  });
+
   it("a retried spawnAgents() brings the agent up when the failed batch started nothing (#634)", async () => {
     const bus = createFakeBus();
     // First attempt: the only agent fails before any process exists (marked like the
