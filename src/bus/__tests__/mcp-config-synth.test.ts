@@ -360,6 +360,151 @@ describe("SessionManager spawn failures a retry may rely on (#634)", () => {
     await second;
     expect(events).toEqual(["issue:a", "revoke-start:a", "revoke-done:a", "issue:a"]);
   });
+
+  it("a revoke that never settles holds only itself; the ones after it leave the set (#636)", async () => {
+    let calls = 0;
+    const { synth } = makeSynth({
+      // The first revoke hangs for good; the ones after it settle at once.
+      revoke: () => (++calls === 1 ? new Promise<void>(() => {}) : undefined),
+    });
+    mgr = new SessionManager({
+      commandOverride: join(cwd, "no-such-claude"),
+      sessionCollisionDetectMs: 0,
+    });
+    mgr.setMcpConfigSynthesizer(synth);
+    const internals = mgr as unknown as {
+      cleanupAgentMcpConfig(cwd: string, id: string): void;
+      pendingRevokes: Map<string, Set<Promise<void>>>;
+    };
+    for (let i = 0; i < 5; i++) internals.cleanupAgentMcpConfig(cwd, "a");
+    expect(internals.pendingRevokes.get("a")?.size).toBe(5);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(internals.pendingRevokes.get("a")?.size).toBe(1);
+  });
+
+  it("a hung revoke costs one bounded wait, not one per later spawn (#636)", async () => {
+    let calls = 0;
+    const { synth } = makeSynth({
+      revoke: () => (++calls === 1 ? new Promise<void>(() => {}) : undefined),
+    });
+    mgr = new SessionManager({
+      commandOverride: join(cwd, "no-such-claude"),
+      sessionCollisionDetectMs: 0,
+      logger: { ...console, warn: () => {} } as unknown as Console,
+    });
+    mgr.setMcpConfigSynthesizer(synth);
+    (
+      mgr as unknown as { cleanupAgentMcpConfig(cwd: string, id: string): void }
+    ).cleanupAgentMcpConfig(cwd, "a");
+    const timed = async () => {
+      const t0 = Date.now();
+      await mgr?.spawnAgent(agentCfg("a", cwd), "cli").catch(() => {});
+      return Date.now() - t0;
+    };
+    expect(await timed()).toBeGreaterThanOrEqual(4_900);
+    expect(await timed()).toBeLessThan(2_000);
+  }, 15_000);
+
+  it("a spawn started more than the bound after the cleanup still waits for the revoke (#636)", async () => {
+    // The wait is bounded from the spawn, not from the cleanup: a revoke that is slow but lands
+    // must still land before the next identity is issued, however late the spawn starts.
+    const events: string[] = [];
+    let release: () => void = () => {};
+    const { synth } = makeSynth({
+      issue: (ptyId): PtyIdentity => {
+        events.push(`issue:${ptyId}`);
+        return { ptyId, issuedAt: 1, headers: { Authorization: "Bearer x" } };
+      },
+      revoke: (ptyId) =>
+        new Promise<void>((r) => {
+          release = () => {
+            events.push(`revoke-done:${ptyId}`);
+            r();
+          };
+        }),
+    });
+    const claude = join(cwd, "claude");
+    writeFileSync(claude, "#!/bin/sh\ncat >/dev/null\n", { mode: 0o755 });
+    chmodSync(claude, 0o755);
+    mgr = new SessionManager({ commandOverride: claude, sessionCollisionDetectMs: 0 });
+    mgr.setMcpConfigSynthesizer(synth);
+    (
+      mgr as unknown as { cleanupAgentMcpConfig(cwd: string, id: string): void }
+    ).cleanupAgentMcpConfig(cwd, "a");
+    await new Promise((r) => setTimeout(r, 5_500));
+    const spawn = mgr.spawnAgent(agentCfg("a", cwd, { supervision: "pty-stdin" }), "cli");
+    try {
+      await new Promise((r) => setTimeout(r, 1_500));
+      expect(events).toEqual([]);
+      release();
+      await spawn;
+      expect(events).toEqual(["revoke-done:a", "issue:a"]);
+    } finally {
+      release();
+      await spawn.catch(() => {});
+    }
+  }, 15_000);
+
+  for (const first of [1, 0] as const) {
+    const label =
+      first === 1 ? "the later revoke settles first" : "the earlier revoke settles first";
+    it(`the next spawn waits for every revoke still in flight, not only the latest (#636): ${label}`, async () => {
+      // Two revokes of the same agent can overlap: a first one outlives the bounded wait and the
+      // attempt after it fails too, or stop() races the exit cleanup.
+      const events: string[] = [];
+      const releases: Array<() => void> = [];
+      const { synth } = makeSynth({
+        issue: (ptyId): PtyIdentity => {
+          events.push(`issue:${ptyId}`);
+          return { ptyId, issuedAt: 1, headers: { Authorization: "Bearer x" } };
+        },
+        revoke: (ptyId) => {
+          const n = releases.length + 1;
+          events.push(`revoke-start:${ptyId}#${n}`);
+          return new Promise<void>((r) => {
+            releases.push(() => {
+              events.push(`revoke-done:${ptyId}#${n}`);
+              r();
+            });
+          });
+        },
+      });
+      const claude = join(cwd, "claude");
+      writeFileSync(claude, "#!/bin/sh\ncat >/dev/null\n", { mode: 0o755 });
+      chmodSync(claude, 0o755);
+      mgr = new SessionManager({ commandOverride: claude, sessionCollisionDetectMs: 0 });
+      mgr.setMcpConfigSynthesizer(synth);
+      const cleanup = (mgr as unknown as { cleanupAgentMcpConfig(cwd: string, id: string): void })
+        .cleanupAgentMcpConfig;
+      cleanup.call(mgr, cwd, "a");
+      cleanup.call(mgr, cwd, "a");
+      const second = 1 - first;
+      releases[first]?.();
+      const spawn = mgr.spawnAgent(agentCfg("a", cwd, { supervision: "pty-stdin" }), "cli");
+      try {
+        await new Promise((r) => setTimeout(r, 50));
+        expect(events).toEqual([
+          "revoke-start:a#1",
+          "revoke-start:a#2",
+          `revoke-done:a#${first + 1}`,
+        ]);
+        releases[second]?.();
+        await spawn;
+        expect(events).toEqual([
+          "revoke-start:a#1",
+          "revoke-start:a#2",
+          `revoke-done:a#${first + 1}`,
+          `revoke-done:a#${second + 1}`,
+          "issue:a",
+        ]);
+      } finally {
+        // On a failed expectation the spawn is still waiting: let it finish here, so it cannot
+        // land in the next test's directory.
+        for (const release of releases) release();
+        await spawn.catch(() => {});
+      }
+    });
+  }
 });
 
 describe("executableMissing (#634)", () => {
