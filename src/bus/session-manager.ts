@@ -971,8 +971,12 @@ export class SessionManager {
    * Entries never reject (a failed confirmation quarantines the session instead).
    */
   private readonly retirements = new Map<string, Promise<void>>();
-  /** #634: an MCP identity revoke still in flight, per agent; a new spawn waits for it (bounded). */
-  private readonly pendingRevokes = new Map<string, Promise<void>>();
+  /**
+   * #634/#636: every MCP identity revoke still in flight, per agent; a new spawn waits for all of
+   * them (bounded on the spawn side). A revoke leaves the set when it settles, or once a spawn has
+   * waited the full bound for it — never on a timer started at the cleanup.
+   */
+  private readonly pendingRevokes = new Map<string, Set<Promise<void>>>();
   /** In-flight `clearSession()` per agent: a second `/clear` joins the first instead of racing it. */
   private readonly clearInFlight = new Map<string, Promise<void>>();
   /**
@@ -1341,13 +1345,20 @@ export class SessionManager {
     if (this.options.argsOverride === undefined) {
       // #634: the previous identity of this agent (e.g. a failed attempt just before) must finish
       // its revoke first, or its cleanup can close the transport the new identity opens.
-      const revoking = this.pendingRevokes.get(agent.id);
-      if (revoking) {
+      const inFlight = this.pendingRevokes.get(agent.id);
+      if (inFlight && inFlight.size > 0) {
+        // #636: wait for the slowest revoke still in flight, not only the latest one.
+        const waited = [...inFlight];
         const settled = await Promise.race([
-          revoking.then(() => true),
+          Promise.all(waited).then(() => true),
           sleepMs(PENDING_REVOKE_WAIT_MS).then(() => false),
         ]);
         if (!settled) {
+          // A spawn gave up on these: later spawns do not wait for them again, so one hung revoke
+          // costs one bounded wait, not one per spawn for the life of the daemon.
+          const current = this.pendingRevokes.get(agent.id);
+          for (const p of waited) current?.delete(p);
+          if (current?.size === 0) this.pendingRevokes.delete(agent.id);
           (this.options.logger ?? console).warn(
             `[bus-session] agent=${agent.id} previous mcp identity revoke still pending after ${PENDING_REVOKE_WAIT_MS} ms — spawning anyway`,
           );
@@ -1900,6 +1911,9 @@ export class SessionManager {
       );
     }
     if (this.mcpSynth) {
+      // #636: an earlier revoke of this agent may still be in flight (it outlived the bounded wait
+      // of the spawn after it, or stop() raced the exit cleanup); it stays in the set, so the next
+      // spawn waits for it too. Entries never reject.
       const pending: Promise<void> = Promise.resolve(this.mcpSynth.revoke(agentId))
         .catch((err) =>
           (this.options.logger ?? console).warn(
@@ -1908,9 +1922,14 @@ export class SessionManager {
           ),
         )
         .then(() => {
-          if (this.pendingRevokes.get(agentId) === pending) this.pendingRevokes.delete(agentId);
+          const set = this.pendingRevokes.get(agentId);
+          if (!set?.delete(pending)) return;
+          if (set.size === 0) this.pendingRevokes.delete(agentId);
         });
-      this.pendingRevokes.set(agentId, pending);
+      // Added only once revoke() has returned: a synchronous throw leaves no empty set behind.
+      const inFlight = this.pendingRevokes.get(agentId);
+      if (inFlight) inFlight.add(pending);
+      else this.pendingRevokes.set(agentId, new Set([pending]));
     }
   }
 
