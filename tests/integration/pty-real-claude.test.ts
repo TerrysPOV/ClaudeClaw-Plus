@@ -33,11 +33,30 @@ import {
 import { createThreadSession, removeThreadSession } from "../../src/sessionManager";
 import { encodeCwdForProjectsDir } from "../../src/bus/jsonl-line-types";
 import { seedClaudeOnboarding, unseedClaudeOnboarding } from "./claude-onboarding";
+import { stderrExcerpt } from "../../src/oneshot/redact";
 
 // Per-turn timeout passed to runTurn. Real Claude can take 30-60s for a cold
 // turn (model warmup, MCP attach, tool resolution); 120s is the operator
 // default in settings.timeouts.* too.
 const TURN_TIMEOUT_MS = 120_000;
+
+// A failed turn's own words, printed before the assertions. Without this a red
+// nightly reads "expected 1 to be 0" and the reason (for an API error, the CLI's
+// error text, which the supervisor returns as rawStdout) never reaches the log.
+// Bounded and credential-masked by the same helper the print path uses. Changes
+// no assertion.
+const FAILURE_EXCERPT_CHARS = 300;
+function logTurnFailure(
+  label: string,
+  result: { exitCode: number; stderr: string; rawStdout: string; reason?: string },
+): void {
+  if (result.exitCode === 0) return;
+  console.error(
+    `[pty-real-claude] ${label}: exit=${result.exitCode}; reason=${result.reason ?? "none"}; ` +
+      `stderr=${JSON.stringify(stderrExcerpt(result.stderr, FAILURE_EXCERPT_CHARS))}; ` +
+      `rawStdout=${JSON.stringify(stderrExcerpt(result.rawStdout, FAILURE_EXCERPT_CHARS))}`,
+  );
+}
 // Outer per-test timeout headroom — covers spawn + multi-turn + reap delays.
 const TEST_TIMEOUT_MS = TURN_TIMEOUT_MS * 3 + 60_000;
 const TEST_PROJECT_DIR = join("/tmp", `claudeclaw-pty-live-${process.pid}`);
@@ -192,6 +211,7 @@ describe("PTY integration — real Claude happy path", () => {
           },
         );
 
+        logTurnFailure("happy-path", result);
         // Shape assertions match RunOnPtyResult in SPEC §3.2.
         expect(typeof result.rawStdout).toBe("string");
         expect(typeof result.stderr).toBe("string");
@@ -224,6 +244,7 @@ describe("PTY integration — real Claude resume smoke", () => {
           timeoutMs: TURN_TIMEOUT_MS,
           threadId,
         });
+        logTurnFailure("resume-turn1", r1);
         expect(r1.exitCode).toBe(0);
 
         // Discover whichever session UUID Claude allocated for this cwd.
@@ -247,6 +268,7 @@ describe("PTY integration — real Claude resume smoke", () => {
           timeoutMs: TURN_TIMEOUT_MS,
           threadId,
         });
+        logTurnFailure("resume-turn2", r2);
         expect(r2.exitCode).toBe(0);
         expect(r2.sessionId).toBe(someSessionId);
       } finally {
@@ -274,6 +296,7 @@ describe("PTY integration — concurrent isolation", () => {
           }),
         );
         const results = await Promise.all(promises);
+        for (const [i, r] of results.entries()) logTurnFailure(`concurrent-${i}`, r);
 
         // Each result must contain its own secret and not any other thread's.
         for (let i = 0; i < threads.length; i++) {
@@ -311,6 +334,7 @@ describe("PTY integration — sentinel-echo turn detection (real claude)", () =>
           timeoutMs: TURN_TIMEOUT_MS,
           threadId,
         });
+        logTurnFailure("sentinel-pong", r);
         expect(r.exitCode).toBe(0);
         expect(r.rawStdout.length).toBeGreaterThan(0);
         // The sentinel string is an implementation detail; the operator must
@@ -334,6 +358,7 @@ describe("PTY integration — sentinel-echo turn detection (real claude)", () =>
           timeoutMs: TURN_TIMEOUT_MS,
           threadId,
         });
+        logTurnFailure("sentinel-turn1", r1);
         expect(r1.exitCode).toBe(0);
         expect(r1.rawStdout.toLowerCase()).toContain("alpha");
 
@@ -341,6 +366,7 @@ describe("PTY integration — sentinel-echo turn detection (real claude)", () =>
           timeoutMs: TURN_TIMEOUT_MS,
           threadId,
         });
+        logTurnFailure("sentinel-turn2", r2);
         expect(r2.exitCode).toBe(0);
         expect(r2.rawStdout.toLowerCase()).toContain("bravo");
         // Each response must not contain the other prompt's keyword echoed

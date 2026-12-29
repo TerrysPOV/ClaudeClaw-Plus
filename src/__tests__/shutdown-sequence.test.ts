@@ -105,6 +105,15 @@ describe("createShutdownController", () => {
     expect(ctl.aborted).toBe(true);
     expect(ctl.signal.aborted).toBe(true);
   });
+
+  it("requested turns true on the first request and stays true (#634)", () => {
+    const ctl = createShutdownController();
+    expect(ctl.requested).toBe(false);
+    ctl.request();
+    expect(ctl.requested).toBe(true);
+    ctl.request();
+    expect(ctl.requested).toBe(true);
+  });
 });
 
 describe("shutdown with the real memory save", () => {

@@ -34,13 +34,14 @@ vi.mock("../../gateway", () => ({
 // Mock sendMessage for telegram
 const mockTelegramSendMessage = vi.fn();
 vi.mock("../../commands/telegram", () => ({
-  sendMessage: mockTelegramSendMessage,
+  // Lazy: bun >= 1.5 hoists vi.mock above the const (TDZ); bun 1.4 has no vi.hoisted.
+  sendMessage: (...args: unknown[]) => mockTelegramSendMessage(...args),
 }));
 
 // Mock sendMessage for discord
 const mockDiscordSendMessage = vi.fn();
 vi.mock("../../commands/discord", () => ({
-  sendMessage: mockDiscordSendMessage,
+  sendMessage: (...args: unknown[]) => mockDiscordSendMessage(...args),
 }));
 
 // Import mocked functions after vi.mock
