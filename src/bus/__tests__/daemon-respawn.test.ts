@@ -27,7 +27,11 @@ import { quarantineSession } from "../../runner/pty-quarantine";
 import type { PtyProcess } from "../../runner/pty-process";
 import { createDaemonSessionManager } from "../runtime-mount";
 import type { SessionManager } from "../session-manager";
-import { createFileOwnershipStore } from "../session-ownership";
+import {
+  createFileOwnershipStore,
+  createSystemProbe,
+  type ProcessProbe,
+} from "../session-ownership";
 import type { AgentConfig } from "../types";
 
 /** A stand-in for the claude CLI. Paths are baked in, so nothing is read from the environment. */
@@ -81,7 +85,7 @@ describe("the daemon's session manager respawns an agent killed from outside", (
   afterEach(async () => {
     if (mgr) {
       mgr.suspendAutoRespawn();
-      for (const id of ["killed", "quarantined"]) {
+      for (const id of ["killed", "quarantined", "teardown"]) {
         if (mgr.getAgent(id)) {
           await mgr
             .stop(id)
@@ -95,7 +99,11 @@ describe("the daemon's session manager respawns an agent killed from outside", (
     rmSync(root, { recursive: true, force: true });
   });
 
-  function setup(id: string, sessionId: string, extra: { retryMs?: number } = {}) {
+  function setup(
+    id: string,
+    sessionId: string,
+    extra: { retryMs?: number; probe?: ProcessProbe } = {},
+  ) {
     const cwd = join(root, `work-${id}`);
     const agentsDir = join(root, `agents-${id}`);
     const projectsDir = join(root, "projects");
@@ -113,6 +121,7 @@ describe("the daemon's session manager respawns an agent killed from outside", (
       projectsDir,
       unexpectedExitRespawnDelayMs: 100,
       unexpectedExitRespawnRetryMs: extra.retryMs,
+      processProbe: extra.probe,
     });
     const agent: AgentConfig = {
       id,
@@ -169,11 +178,22 @@ describe("the daemon's session manager respawns an agent killed from outside", (
 
   it("a respawn refused by a quarantined session is tried again, and succeeds once the OS confirms", async () => {
     const sessionId = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
-    const { mgr: m, agent, starts } = setup("quarantined", sessionId, { retryMs: 300 });
-    const first = await m.spawnAgent(agent, "telegram");
-    // A process on the session the OS has not confirmed gone yet (a D-state claude, say): every
-    // spawn on the session is refused until its exit is confirmed.
+    // The agent's own claude stays visible after its exit event (a D-state one, say): the ownership
+    // guard would read it as a live owner and rotate the session, losing the conversation.
     let stillThere = true;
+    const system = createSystemProbe();
+    const seen = new Map<number, Awaited<ReturnType<ProcessProbe["read"]>>>();
+    const probe: ProcessProbe = {
+      async read(pid, timeoutMs) {
+        const now = await system.read(pid, timeoutMs);
+        if (now) seen.set(pid, now);
+        return now ?? (stillThere ? (seen.get(pid) ?? null) : null);
+      },
+      kill: (pid, signal) => system.kill(pid, signal),
+    };
+    const { mgr: m, agent, starts } = setup("quarantined", sessionId, { retryMs: 300, probe });
+    const first = await m.spawnAgent(agent, "telegram");
+    // Every spawn on the session is refused until its exit is confirmed.
     const confirm = async (): Promise<void> => {
       if (stillThere) throw new Error("still there");
     };
@@ -198,12 +218,61 @@ describe("the daemon's session manager respawns an agent killed from outside", (
       errored.some((l) => l.includes("agent=quarantined") && l.includes("trying again in 0.3s")),
     ).toBe(true);
     expect(m.getAgent(agent.id)).toBeUndefined();
+    expect(agent.session_id).toBe(sessionId);
 
     stillThere = false; // the OS confirms the exit: the next attempt gets through the gate
     await waitForNewPid(m, agent.id, first.pid, starts);
     const second = m.getAgent(agent.id);
     expect(second).toBeDefined();
     expect(starts().at(-1)).toBe(`${second?.pid} resume ${sessionId}`);
+  }, 30_000);
+
+  it("a respawn overtaken by the teardown starts no claude", async () => {
+    const sessionId = "aaaaaaaa-bbbb-4ccc-8ddd-000000000000";
+    const { mgr: m, agent, starts } = setup("teardown", sessionId);
+    const first = await m.spawnAgent(agent, "telegram");
+    // Hold the respawn at the gate before the spawn: the OS's answer comes only when released.
+    let release!: () => void;
+    let asked = false;
+    const answer = new Promise<void>((r) => {
+      release = r;
+    });
+    const confirm = (): Promise<void> => {
+      asked = true;
+      return answer;
+    };
+    quarantineSession(
+      `test:${agent.id}`,
+      {
+        label: "stand-in",
+        pid: 999_998,
+        sessionId,
+        dispose: confirm,
+        confirmExit: confirm,
+      } as unknown as PtyProcess,
+      "test-unconfirmed",
+    );
+    asked = false;
+    process.kill(first.pid, "SIGTERM");
+    const deadline = Date.now() + 10_000;
+    while (
+      Date.now() < deadline &&
+      !(asked && warned.some((l) => l.includes("agent=teardown") && l.includes("respawning (1/3")))
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(asked).toBe(true);
+
+    const settled = m.suspendAutoRespawn();
+    release();
+    await settled;
+
+    expect(warned.some((l) => l.includes("agent=teardown") && l.includes("not respawned"))).toBe(
+      true,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    expect(m.getAgent(agent.id)).toBeUndefined();
+    expect(starts().length).toBe(1);
   }, 30_000);
 
   it("start.ts builds the daemon's manager through createDaemonSessionManager", () => {

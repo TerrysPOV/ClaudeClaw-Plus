@@ -1308,6 +1308,74 @@ describe("respawn after an exit outside stop()", () => {
     await mgr.stop(agent.id);
   }, 15000);
 
+  it("an executable missing at the respawn is a failed attempt, not a live agent (child mode)", async () => {
+    const bin = join(pmDir, "agent.sh");
+    const write = (body: string): void => {
+      writeFileSync(bin, `#!/bin/sh\n${body}\n`);
+      chmodSync(bin, 0o755);
+    };
+    write("sleep 0.3; exit 1");
+    const mgr = new SessionManager({
+      commandOverride: bin,
+      argsOverride: [],
+      busSocketPath: "/tmp/test-bus.sock",
+      respawnOnUnexpectedExit: true,
+      unexpectedExitRespawnDelayMs: 0,
+      unexpectedExitRespawnRetryMs: 1500,
+    });
+    const agent = mkAgent({ id: "gone-bin", supervision: "process-stream-json" });
+    const first = await mgr.spawnAgent(agent, "discord");
+    rmSync(bin);
+    await waitForExit(first);
+    await waitFor(() => errored.some((l) => l.includes("trying again in 1.5s")), 5000);
+    expect(mgr.getAgent(agent.id)).toBeUndefined();
+    write("exec cat");
+    await waitFor(() => mgr.getAgent(agent.id) !== undefined, 5000);
+    expect(mgr.getAgent(agent.id)?.pid).toBeGreaterThan(0);
+    await mgr.stop(agent.id);
+  }, 15000);
+
+  it("the tmux client's immediate exit is not a crash: no respawn", async () => {
+    const calls = join(pmDir, "tmux-calls");
+    writeFileSync(join(pmDir, "tmux"), `#!/bin/sh\necho x >> '${calls}'\nexit 0\n`);
+    chmodSync(join(pmDir, "tmux"), 0o755);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${pmDir}:${origPath}`;
+    try {
+      const mgr = mgrRunning("true");
+      const proc = await mgr.spawnAgent(mkAgent({ id: "in-tmux", supervision: "tmux" }), "discord");
+      await waitForExit(proc);
+      await new Promise((r) => setTimeout(r, 600));
+    } finally {
+      process.env.PATH = origPath;
+    }
+    expect(starts(calls)).toBe(1);
+    expect(warned.filter((l) => l.includes("respawning"))).toEqual([]);
+    expect(errored).toEqual([]);
+  });
+
+  it("a respawn that collides twice and fails asks for ONE further respawn, not three", async () => {
+    const marker = join(pmDir, "starts");
+    const mgr = new SessionManager({
+      commandOverride: "/bin/sh",
+      argsOverride: [
+        "-c",
+        `echo x >> '${marker}'; echo "Error: Session ID 00000000-0000-4000-8000-000000000bad is already in use"; sleep 0.2; exit 1`,
+      ],
+      busSocketPath: "/tmp/test-bus.sock",
+      persistRotatedSessionId: async () => {},
+      sessionCollisionDetectMs: 1000,
+      respawnOnUnexpectedExit: true,
+      unexpectedExitRespawnDelayMs: 50,
+      unexpectedExitRespawnRetryMs: 50,
+    });
+    await mgr.spawnAgent(mkAgent({ id: "collides" }), "discord").catch(() => {});
+    await waitFor(() => errored.some((l) => l.includes("SUSPENDED")), 15000);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(errored.filter((l) => l.includes("SUSPENDED"))).toHaveLength(1);
+    expect(warned.filter((l) => l.includes("— respawning"))).toHaveLength(3);
+  }, 20000);
+
   it("stop() does not trigger a respawn", async () => {
     const mgr = mgrRunning("cat");
     const agent = mkAgent({ id: "stopped" });

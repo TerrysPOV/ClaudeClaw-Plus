@@ -779,7 +779,7 @@ export async function mountBusRuntime(
         if (stopped) return;
         stopped = true;
         // No auto-respawn from here on: an agent that dies during teardown stays down.
-        sessionManager.suspendAutoRespawn?.();
+        const respawnsSettled = Promise.resolve(sessionManager.suspendAutoRespawn?.());
         // Agent-job runner: cancel in-flight jobs + clear the queue so no
         // headless claude (PTY by default) outlives the daemon, and detach the handler so
         // a late `job_request` gets a clean "not enabled" error (#296 PR 3).
@@ -817,13 +817,13 @@ export async function mountBusRuntime(
           logger.error("[bus-runtime] setSlashCommandHandler(null) failed", err);
         }
         // #636: a deferred spawn still in flight (SIGTERM during the collision-detection window or
-        // the ownership record) would register its agent after the sweep below. Let it finish
+        // the ownership record), or a respawn, would register its agent after the sweep below. Let it finish
         // first; it spawns no further agent once `stopped` is set. Bounded so a slow spawn cannot
         // push the shutdown past the stop commands' SIGKILL deadline.
-        if (inFlightBatches.size > 0) {
+        {
           let timer: ReturnType<typeof setTimeout> | undefined;
           const finished = await Promise.race([
-            Promise.allSettled([...inFlightBatches]).then(() => true),
+            Promise.allSettled([respawnsSettled, ...inFlightBatches]).then(() => true),
             new Promise<boolean>((resolve) => {
               timer = setTimeout(() => resolve(false), IN_FLIGHT_SPAWN_WAIT_MS);
             }),
@@ -831,7 +831,7 @@ export async function mountBusRuntime(
           clearTimeout(timer);
           if (!finished) {
             logger.warn(
-              `[bus-runtime] stop(): a deferred agent spawn is still in flight after ${IN_FLIGHT_SPAWN_WAIT_MS} ms — not waiting for it`,
+              `[bus-runtime] stop(): an agent spawn is still in flight after ${IN_FLIGHT_SPAWN_WAIT_MS} ms — not waiting for it`,
             );
           }
         }

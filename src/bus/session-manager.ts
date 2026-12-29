@@ -30,7 +30,7 @@
  * `session-agent-process.ts` to keep this file under the 500-LOC budget.
  */
 
-import { spawn as nodeSpawnChildProcess } from "node:child_process";
+import { type ChildProcess, spawn as nodeSpawnChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants as fsConstants, existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -970,6 +970,10 @@ export class SessionManager {
   private readonly exitRespawnHistory = new Map<string, number[]>();
   /** Set by `suspendAutoRespawn()` when the daemon tears down: no respawn after that. */
   private autoRespawnSuspended = false;
+  /** Agents with a respawn waiting for its turn: one is enough, however many exits asked for it. */
+  private readonly pendingRespawns = new Set<string>();
+  /** Respawns past their wait, by agent: a spawn made for one stands down once suspended. */
+  private readonly runningRespawns = new Map<string, Promise<void>>();
   /** #402: tailers constructed per agent, in order — see JsonlTailerOptions.generation. */
   private readonly tailerGeneration = new Map<string, number>();
   /**
@@ -1427,6 +1431,10 @@ export class SessionManager {
       await assertSessionWritable({ sessionId: agent.session_id });
       // #634: checked before AND after the primitive (catch below): a file that disappears in
       // between must not make a failure after the child existed look like "never started".
+      // A respawn overtaken by the teardown stops here: `stop()` found no record to end.
+      if (this.autoRespawnSuspended && this.runningRespawns.has(agent.id)) {
+        throw new Error(`agent ${agent.id}: respawn abandoned, the daemon is shutting down`);
+      }
       missingBefore = mode === "pty-stdin" && executableMissing(cmd, env.PATH, realCwd);
       primitiveCalled = true;
       if (mode === "pty-stdin") {
@@ -1593,7 +1601,11 @@ export class SessionManager {
         // must also drop the restart-budget entry so a churn of distinct
         // agent ids can't leak number[] entries for the life of the manager.
         this.restartHistory.delete(agent.id);
-        if (!current.stopping) this.scheduleRespawnAfterExit(current, code);
+        // Under tmux the tracked process is the `new-session -d` client, which exits at once while
+        // claude lives on in the tmux server: its exit says nothing about the agent.
+        if (!current.stopping && current.mode !== "tmux") {
+          this.scheduleRespawnAfterExit(current, code);
+        }
       }
     });
 
@@ -1873,7 +1885,22 @@ export class SessionManager {
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    this.assertChildStarted(agent.id, cmd, child);
     return new ChildAgentProcess(agent.id, mode, child);
+  }
+
+  /**
+   * `spawn()` reports a missing executable with an `error` event, not a throw, and no `exit`
+   * follows: unchecked, the agent would stay registered as alive with no process behind it.
+   */
+  private assertChildStarted(agentId: string, cmd: string, child: ChildProcess): void {
+    child.on("error", (err) =>
+      (this.options.logger ?? console).error(
+        `[bus-session] agent=${agentId} child process error`,
+        err,
+      ),
+    );
+    if (child.pid === undefined) throw new Error(`agent ${agentId}: could not start ${cmd}`);
   }
 
   private spawnTmux(
@@ -1914,6 +1941,7 @@ export class SessionManager {
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    this.assertChildStarted(agent.id, "tmux", child);
     return new ChildAgentProcess(agent.id, "tmux", child);
   }
 
@@ -2051,10 +2079,13 @@ export class SessionManager {
   /**
    * Stop respawning agents that exit outside `stop()`. The runtime mount calls
    * this first thing in its teardown, so an agent that dies while the daemon
-   * shuts down is not brought back behind its back.
+   * shuts down is not brought back behind its back. Resolves once the respawns
+   * already running have settled: one past its last check registers its agent,
+   * which the teardown can then stop. Never rejects.
    */
-  suspendAutoRespawn(): void {
+  async suspendAutoRespawn(): Promise<void> {
     this.autoRespawnSuspended = true;
+    await Promise.all(this.runningRespawns.values());
   }
 
   /**
@@ -2070,52 +2101,97 @@ export class SessionManager {
     delayMs = this.options.unexpectedExitRespawnDelayMs ?? 5000,
   ): void {
     if (!this.options.respawnOnUnexpectedExit || this.autoRespawnSuspended) return;
-    const { agent, origin } = record;
-    const log = this.options.logger ?? console;
+    const id = record.agent.id;
+    // A spawn that rotates its session id can exit twice and then fail: one respawn covers all three.
+    if (this.pendingRespawns.has(id)) return;
+    this.pendingRespawns.add(id);
     void (async () => {
       await sleepMs(delayMs);
       // The OS's word first: the session stays fenced (or quarantined) until then.
-      await (this.retirementRuns.get(record) ?? Promise.resolve());
-      await this.enqueueLifecycle(agent.id, async () => {
-        if (this.autoRespawnSuspended || this.agents.has(agent.id)) return;
-        const nowMs = (this.options.now ?? Date.now)();
-        const history = this.exitRespawnHistory.get(agent.id) ?? [];
-        for (let i = history.length - 1; i >= 0; i--) {
-          if (nowMs - (history[i] as number) >= RESTART_WINDOW_MS) history.splice(i, 1);
-        }
-        this.exitRespawnHistory.set(agent.id, history);
-        if (history.length >= MAX_RESTARTS_PER_WINDOW) {
-          log.error(
-            `[bus-session] CRITICAL agent=${agent.id} exited (code=${code}) after ${history.length} ` +
-              `respawns in ${RESTART_WINDOW_MS / 60000}min — auto-respawn SUSPENDED, ` +
-              `operator intervention required`,
-          );
-          return;
-        }
-        history.push(nowMs);
-        log.warn(
-          `[bus-session] agent=${agent.id} exited outside stop() (code=${code}) — respawning ` +
-            `(${history.length}/${MAX_RESTARTS_PER_WINDOW} in ${RESTART_WINDOW_MS / 60000}min)`,
-        );
-        await this.spawnAgentInternal(agent, origin, 0);
-      }).catch((err: unknown) => {
-        // A spawn that throws before a process exists leaves no exit behind it, so nothing else
-        // would ever try again (a session still quarantined because the old process's exit was not
-        // yet confirmed, an ownership record not yet proved gone, a transient PTY fault). Try again
-        // later: the gate re-asks the OS each time, and the budget above bounds the attempts.
-        if (this.autoRespawnSuspended || this.agents.has(agent.id)) {
-          log.error(`[bus-session] CRITICAL agent=${agent.id} respawn after exit failed`, err);
-          return;
-        }
-        const retryMs = this.options.unexpectedExitRespawnRetryMs ?? 30_000;
+      await this.retirementRuns.get(record);
+    })()
+      .catch((err: unknown) =>
+        (this.options.logger ?? console).error(
+          `[bus-session] agent=${id} waiting for the old process failed; respawning anyway`,
+          err,
+        ),
+      )
+      .then(() =>
+        this.enqueueLifecycle(id, async () => {
+          this.pendingRespawns.delete(id);
+          const run = this.respawnAfterExit(record, code);
+          this.runningRespawns.set(id, run);
+          try {
+            await run;
+          } finally {
+            this.runningRespawns.delete(id);
+          }
+        }),
+      );
+  }
+
+  /** One respawn attempt, inside the lifecycle queue. Never rejects. */
+  private async respawnAfterExit(
+    record: AgentRecord,
+    code: number | null | undefined,
+  ): Promise<void> {
+    const { agent, origin } = record;
+    const log = this.options.logger ?? console;
+    if (this.autoRespawnSuspended || this.agents.has(agent.id)) return;
+    const nowMs = (this.options.now ?? Date.now)();
+    const history = (this.exitRespawnHistory.get(agent.id) ?? []).filter(
+      (at) => nowMs - at < RESTART_WINDOW_MS,
+    );
+    this.exitRespawnHistory.set(agent.id, history);
+    if (history.length >= MAX_RESTARTS_PER_WINDOW) {
+      log.error(
+        `[bus-session] CRITICAL agent=${agent.id} exited (code=${code}) after ${history.length} ` +
+          `respawns in ${RESTART_WINDOW_MS / 60000}min — auto-respawn SUSPENDED, ` +
+          `operator intervention required`,
+      );
+      return;
+    }
+    history.push(nowMs);
+    log.warn(
+      `[bus-session] agent=${agent.id} exited outside stop() (code=${code}) — respawning ` +
+        `(${history.length}/${MAX_RESTARTS_PER_WINDOW} in ${RESTART_WINDOW_MS / 60000}min)`,
+    );
+    // `spawnAgentInternal` looks the respawn up in `runningRespawns`; the caller sets it in this tick.
+    await Promise.resolve();
+    try {
+      // Before the ownership guard inside the spawn: while the old process is not confirmed gone, the
+      // guard sees a live owner and rotates to a fresh session, which loses the conversation. A
+      // quarantined session fails here instead, and the attempt is made again later.
+      await assertSessionWritable({ sessionId: agent.session_id });
+      await this.spawnAgentInternal(agent, origin, 0);
+    } catch (err) {
+      if (this.autoRespawnSuspended) {
+        log.warn(`[bus-session] agent=${agent.id} not respawned: the daemon is shutting down`, err);
+        return;
+      }
+      if (this.agents.has(agent.id)) {
         log.error(
-          `[bus-session] CRITICAL agent=${agent.id} respawn after exit failed — the agent is DOWN; ` +
-            `trying again in ${retryMs / 1000}s (within the respawn budget)`,
+          `[bus-session] CRITICAL agent=${agent.id} respawn after exit failed, but a process is ` +
+            `still registered for it — no further attempt until that one exits`,
           err,
         );
-        this.scheduleRespawnAfterExit(record, code, retryMs);
-      });
-    })();
+        return;
+      }
+      // A spawn that throws before a process exists leaves no exit behind it, so nothing else
+      // would ever try again (a session still quarantined because the old process's exit was not
+      // yet confirmed, an ownership record not yet proved gone, a transient PTY fault). Try again
+      // later: the gate re-asks the OS each time, and the budget above bounds the attempts.
+      const retryMs = this.options.unexpectedExitRespawnRetryMs ?? 30_000;
+      const next = this.pendingRespawns.has(agent.id)
+        ? "the respawn its exit asked for follows"
+        : `trying again in ${retryMs / 1000}s`;
+      log.error(
+        `[bus-session] CRITICAL agent=${agent.id} respawn after exit failed — the agent is DOWN; ` +
+          `${next} (within the respawn budget)`,
+        err,
+      );
+      this.scheduleRespawnAfterExit(record, code, retryMs);
+    }
   }
 
   /**
