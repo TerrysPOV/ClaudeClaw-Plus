@@ -211,20 +211,24 @@ describe("the daemon's session manager respawns an agent killed from outside", (
 
     process.kill(first.pid, "SIGTERM");
     const failedAt = Date.now() + 10_000;
-    while (Date.now() < failedAt && !errored.some((l) => l.includes("the agent is DOWN"))) {
+    while (Date.now() < failedAt && !errored.some((l) => l.includes("is DOWN"))) {
       await new Promise((r) => setTimeout(r, 50));
     }
     expect(
-      errored.some((l) => l.includes("agent=quarantined") && l.includes("trying again in 0.3s")),
+      errored.some((l) => l.includes("agent=quarantined") && l.includes("asking again every 0.3s")),
     ).toBe(true);
+    // Longer than the budget of 3 would last: a refusal starts nothing, so it must cost nothing.
+    await new Promise((r) => setTimeout(r, 2000));
     expect(m.getAgent(agent.id)).toBeUndefined();
     expect(agent.session_id).toBe(sessionId);
+    expect(errored.filter((l) => l.includes("agent=quarantined"))).toHaveLength(1);
 
     stillThere = false; // the OS confirms the exit: the next attempt gets through the gate
     await waitForNewPid(m, agent.id, first.pid, starts);
     const second = m.getAgent(agent.id);
     expect(second).toBeDefined();
     expect(starts().at(-1)).toBe(`${second?.pid} resume ${sessionId}`);
+    expect(warned.some((l) => l.includes("agent=quarantined") && l.includes("(1/3"))).toBe(true);
   }, 30_000);
 
   it("a respawn overtaken by the teardown starts no claude", async () => {

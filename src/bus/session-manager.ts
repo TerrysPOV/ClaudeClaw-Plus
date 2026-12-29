@@ -113,9 +113,9 @@ export interface SessionManagerOptions {
   /** Wait before such a respawn (default 5000 ms). Test seam. */
   unexpectedExitRespawnDelayMs?: number;
   /**
-   * Wait before another attempt when such a respawn FAILED (default 30000 ms), e.g. because the old
-   * process's retirement could not be confirmed yet and its session is quarantined. Every attempt
-   * counts against the respawn budget, so the attempts are bounded. Test seam.
+   * Wait before another attempt when such a respawn FAILED (default 30000 ms). Every attempt counts
+   * against the respawn budget, except one refused because the old process is not confirmed gone
+   * yet: that one starts nothing and is repeated until the OS confirms. Test seam.
    */
   unexpectedExitRespawnRetryMs?: number;
   /**
@@ -2099,6 +2099,7 @@ export class SessionManager {
     record: AgentRecord,
     code: number | null | undefined,
     delayMs = this.options.unexpectedExitRespawnDelayMs ?? 5000,
+    refused = false,
   ): void {
     if (!this.options.respawnOnUnexpectedExit || this.autoRespawnSuspended) return;
     const id = record.agent.id;
@@ -2119,7 +2120,7 @@ export class SessionManager {
       .then(() =>
         this.enqueueLifecycle(id, async () => {
           this.pendingRespawns.delete(id);
-          const run = this.respawnAfterExit(record, code);
+          const run = this.respawnAfterExit(record, code, refused);
           this.runningRespawns.set(id, run);
           try {
             await run;
@@ -2130,10 +2131,14 @@ export class SessionManager {
       );
   }
 
-  /** One respawn attempt, inside the lifecycle queue. Never rejects. */
+  /**
+   * One respawn attempt, inside the lifecycle queue. Never rejects. `refused`: the attempt before
+   * this one already said that the session is quarantined.
+   */
   private async respawnAfterExit(
     record: AgentRecord,
     code: number | null | undefined,
+    refused: boolean,
   ): Promise<void> {
     const { agent, origin } = record;
     const log = this.options.logger ?? console;
@@ -2151,6 +2156,23 @@ export class SessionManager {
       );
       return;
     }
+    const retryMs = this.options.unexpectedExitRespawnRetryMs ?? 30_000;
+    // Before the ownership guard inside the spawn: while the old process is not confirmed gone, the
+    // guard sees a live owner and rotates to a fresh session, which loses the conversation. A
+    // refusal starts nothing, so it costs no budget and is asked again until the OS confirms.
+    try {
+      await assertSessionWritable({ sessionId: agent.session_id });
+    } catch (err) {
+      if (!refused) {
+        log.error(
+          `[bus-session] CRITICAL agent=${agent.id} is DOWN: its old process is not confirmed ` +
+            `gone, so its session cannot be started yet; asking again every ${retryMs / 1000}s`,
+          err,
+        );
+      }
+      this.scheduleRespawnAfterExit(record, code, retryMs, true);
+      return;
+    }
     history.push(nowMs);
     log.warn(
       `[bus-session] agent=${agent.id} exited outside stop() (code=${code}) — respawning ` +
@@ -2159,10 +2181,6 @@ export class SessionManager {
     // `spawnAgentInternal` looks the respawn up in `runningRespawns`; the caller sets it in this tick.
     await Promise.resolve();
     try {
-      // Before the ownership guard inside the spawn: while the old process is not confirmed gone, the
-      // guard sees a live owner and rotates to a fresh session, which loses the conversation. A
-      // quarantined session fails here instead, and the attempt is made again later.
-      await assertSessionWritable({ sessionId: agent.session_id });
       await this.spawnAgentInternal(agent, origin, 0);
     } catch (err) {
       if (this.autoRespawnSuspended) {
@@ -2172,16 +2190,14 @@ export class SessionManager {
       if (this.agents.has(agent.id)) {
         log.error(
           `[bus-session] CRITICAL agent=${agent.id} respawn after exit failed, but a process is ` +
-            `still registered for it — no further attempt until that one exits`,
+            `still registered for it — no further attempt`,
           err,
         );
         return;
       }
       // A spawn that throws before a process exists leaves no exit behind it, so nothing else
-      // would ever try again (a session still quarantined because the old process's exit was not
-      // yet confirmed, an ownership record not yet proved gone, a transient PTY fault). Try again
-      // later: the gate re-asks the OS each time, and the budget above bounds the attempts.
-      const retryMs = this.options.unexpectedExitRespawnRetryMs ?? 30_000;
+      // would ever try again (an ownership record not yet proved gone, a missing executable, a
+      // transient PTY fault). Try again later; the budget above bounds the attempts.
       const next = this.pendingRespawns.has(agent.id)
         ? "the respawn its exit asked for follows"
         : `trying again in ${retryMs / 1000}s`;
