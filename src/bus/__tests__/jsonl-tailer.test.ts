@@ -1599,6 +1599,50 @@ describe("onTurnObserved — tailer-confirmed turn with transcript offset (#212)
     expect(seen).toEqual(["the prompt", "the prompt"]);
   });
 
+  it("an idle compaction summary is not published as a prompt (no phantom turn)", async () => {
+    // Observed live: "Compacted while idle" writes compact_boundary + the
+    // isCompactSummary user line and nothing after it. As a `prompt` it marked
+    // the agent's turn active on the bus forever and every later delivery
+    // queued behind it.
+    writeFileSync(sessionPath, "");
+    const { bus, events } = createMockBus();
+    const ingested: string[] = [];
+    tailer = new JsonlTailer({
+      bus,
+      agent_id: AGENT_ID,
+      session_id: SESSION_ID,
+      cwd,
+      projectsDir,
+      onError: () => {},
+      onPromptIngested: (p) => ingested.push(p.text),
+    });
+    await tailer.start();
+    await appendFile(
+      sessionPath,
+      jsonl(
+        {
+          type: "system",
+          subtype: "compact_boundary",
+          content: "Conversation compacted",
+          compactMetadata: { trigger: "auto", preTokens: 1 },
+          sessionId: SESSION_ID,
+        },
+        {
+          type: "user",
+          isCompactSummary: true,
+          message: { role: "user", content: "This session is being continued…" },
+          sessionId: SESSION_ID,
+        },
+      ),
+    );
+    for (let i = 0; i < 100 && !events.some((e) => e.topic === "system.compact_summary"); i++)
+      await new Promise((r) => setTimeout(r, 20));
+    expect(events.some((e) => e.topic === "system.compact_summary")).toBe(true);
+    expect(events.some((e) => e.topic === "session.compact")).toBe(true);
+    expect(events.filter((e) => e.topic === "prompt")).toEqual([]);
+    expect(ingested).toEqual([]);
+  });
+
   it("a CLI continuation (isMeta, array text, no channel) starts a turn nobody's receipt owns", async () => {
     writeFileSync(sessionPath, "");
     const { bus } = createMockBus();
