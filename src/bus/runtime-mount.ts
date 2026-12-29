@@ -61,6 +61,31 @@ import { StallWatchdog, DEFAULT_STALL_CONFIG, type StallWatchdogConfig } from ".
 import { createStallAlertNotifier } from "./stall-alert-delivery";
 import { probeProcessTreeCpu, classifyKill, appendStallKillAudit } from "./stall-forensics";
 
+/**
+ * #636: how long stop() waits for a deferred spawn still in flight before it sweeps the agents.
+ * Kept inside the 5 s teardown margin the stop commands allow before they escalate to SIGKILL.
+ * A spawn that returns later, while the daemon is still up, is stopped by its own batch (see
+ * spawnAgentBatch); one still running at process exit is not.
+ */
+const IN_FLIGHT_SPAWN_WAIT_MS = 3_000;
+
+/**
+ * Thrown by a failed spawn batch. `rolledBack` lists the agents of that batch
+ * that had started and were stopped again: when it is not empty, a stopped
+ * process may not be confirmed gone yet, so a caller must not retry the batch
+ * on its own (#634).
+ */
+export class AgentBatchSpawnError extends Error {
+  constructor(
+    message: string,
+    readonly rolledBack: readonly string[],
+    cause: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "AgentBatchSpawnError";
+  }
+}
+
 export interface BusRuntimeHandle {
   /** The mounted BusCore. Adapters / tests subscribe via this. */
   bus: BusCore;
@@ -499,6 +524,9 @@ export async function mountBusRuntime(
     // once teardown has begun — never start a new ~60s summary subprocess while
     // the handle is stopping (it would outlive stop()). Set true in stop().
     let stopped = false;
+    // #636: deferred `spawnAgents()` batches still running; stop() lets them finish (bounded)
+    // before it sweeps, so an agent a batch registers during shutdown is stopped too.
+    const inFlightBatches = new Set<Promise<void>>();
 
     const rotateAgent = createRotateAgent({
       restart: (id) => sessionManager.restart(id, { reason: "rotation" }),
@@ -530,8 +558,25 @@ export async function mountBusRuntime(
     ): Promise<void> {
       const spawnedThisBatch: string[] = [];
       for (const agent of batch) {
+        // #636: stop() began while this batch was running: spawn no more. The agents this batch
+        // already spawned are in `spawned`, and stop() sweeps them once the batch returns.
+        if (stopped) throw new Error("[bus-runtime] spawnAgents: handle stopped mid-batch");
         try {
           await sessionManager.spawnAgent(agent, batchOrigin);
+          if (stopped) {
+            // #636: stop() began during this spawn, and its sweep may already be past (bounded
+            // wait). Stop this agent here rather than leave it to the sweep, and report the batch
+            // as cut short so the caller does not carry on with the boot.
+            await sessionManager
+              .stop(agent.id)
+              .catch((stopErr) =>
+                logger.error(
+                  `[bus-runtime] stop during shutdown failed for agent=${agent.id}`,
+                  stopErr,
+                ),
+              );
+            throw new Error("[bus-runtime] spawnAgents: handle stopped mid-batch");
+          }
           spawned.push(agent.id);
           spawnedThisBatch.push(agent.id);
           logger.info(`[bus-runtime] spawned agent=${agent.id}`);
@@ -546,9 +591,10 @@ export async function mountBusRuntime(
             const idx = spawned.lastIndexOf(id);
             if (idx >= 0) spawned.splice(idx, 1);
           }
-          throw new Error(
+          throw new AgentBatchSpawnError(
             `[bus-runtime] failed to spawn agent="${agent.id}": ${err instanceof Error ? err.message : String(err)}`,
-            { cause: err },
+            spawnedThisBatch,
+            err,
           );
         }
       }
@@ -671,7 +717,13 @@ export async function mountBusRuntime(
         if (stopped) {
           throw new Error("[bus-runtime] spawnAgents called on a stopped handle");
         }
-        await spawnAgentBatch(batch ?? declaredAgents, spawnOriginOverride ?? origin);
+        const run = spawnAgentBatch(batch ?? declaredAgents, spawnOriginOverride ?? origin);
+        inFlightBatches.add(run);
+        try {
+          await run;
+        } finally {
+          inFlightBatches.delete(run);
+        }
       },
       attachAdapters(more) {
         if (stopped) {
@@ -749,6 +801,25 @@ export async function mountBusRuntime(
           bus.setMcpSendFailedHandler(null);
         } catch (err) {
           logger.error("[bus-runtime] setSlashCommandHandler(null) failed", err);
+        }
+        // #636: a deferred spawn still in flight (SIGTERM during the collision-detection window or
+        // the ownership record) would register its agent after the sweep below. Let it finish
+        // first; it spawns no further agent once `stopped` is set. Bounded so a slow spawn cannot
+        // push the shutdown past the stop commands' SIGKILL deadline.
+        if (inFlightBatches.size > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const finished = await Promise.race([
+            Promise.allSettled([...inFlightBatches]).then(() => true),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(() => resolve(false), IN_FLIGHT_SPAWN_WAIT_MS);
+            }),
+          ]);
+          clearTimeout(timer);
+          if (!finished) {
+            logger.warn(
+              `[bus-runtime] stop(): a deferred agent spawn is still in flight after ${IN_FLIGHT_SPAWN_WAIT_MS} ms — not waiting for it`,
+            );
+          }
         }
         // Stop every spawned agent BEFORE the bus IPC server closes so
         // claude children get a clean `/quit` rather than an aborted
