@@ -7,6 +7,7 @@ import {
   __buildClaudeArgsForTests,
   spawnPty,
   type PtyProcessOptions,
+  UNTRUSTED_REPL_DISPLAY_ARGS,
 } from "../runner/pty-process.js";
 import {
   __resetSupervisorForTests,
@@ -126,6 +127,20 @@ it("the actual untrusted PTY spawn preserves every interactive isolation argumen
       (arg) => !(PRINT_ONLY_UNTRUSTED_ARGS as readonly string[]).includes(arg),
     ),
   );
+});
+
+it("the untrusted PTY spawn turns off CLI animations, and only that, before the isolation flags", async () => {
+  fakeSpawn();
+  expect((await runOnceOnPty(request)).exitCode).toBe(0);
+  const args = __buildClaudeArgsForTests(spawned[0]!);
+  const at = args.indexOf("--settings");
+  expect(at).toBeGreaterThanOrEqual(0);
+  expect(at).toBeLessThan(args.indexOf("--tools"));
+  expect(args.slice(at, at + 2)).toEqual([...UNTRUSTED_REPL_DISPLAY_ARGS]);
+  // Display only: an inline settings object that grew a permission, hook or MCP key would
+  // reach the child even with `--setting-sources ""`.
+  expect(JSON.parse(args[at + 1]!)).toEqual({ prefersReducedMotion: true });
+  expect(args.filter((arg) => arg === "--settings")).toHaveLength(1);
 });
 
 it("the print-only exception is exactly the explicit compensated persistence flag", () => {

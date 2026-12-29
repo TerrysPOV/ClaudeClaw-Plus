@@ -27,11 +27,12 @@ vi.mock("../../governance/client", () => ({
   GovernanceClient: class MockRealGovernanceClient {
     evaluateToolRequest = mockEvaluateToolRequest;
   },
-  getGovernanceClient: mockGetGovernanceClient,
+  // Lazy: bun >= 1.5 hoists vi.mock above the const (TDZ); bun 1.4 has no vi.hoisted.
+  getGovernanceClient: (...args: unknown[]) => (mockGetGovernanceClient as any)(...args),
 }));
 
 vi.mock("../../governance", () => ({
-  evaluateBudget: mockEvaluateBudget,
+  evaluateBudget: (...args: unknown[]) => (mockEvaluateBudget as any)(...args),
   getBudgetState: vi.fn(),
 }));
 

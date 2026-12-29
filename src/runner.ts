@@ -32,6 +32,7 @@ import {
   type SecurityConfig,
   type AgenticMode,
 } from "./config";
+import { appendSessionLogEntry } from "./memory-session-log";
 import { buildClockPromptPrefix } from "./timezone";
 import {
   selectModel as governanceSelectModel,
@@ -2629,29 +2630,11 @@ async function execClaude(
       try {
         const memPath = getMemoryPath(agentName);
         if (existsSync(memPath)) {
-          const { statSync } = await import("fs");
-          const afterMtime = statSync(memPath).mtimeMs;
-
-          // Claude wrote memory if the file was modified after we started this invocation
-          const claudeWroteMemory = afterMtime > memMtimeBefore;
-
-          if (!claudeWroteMemory) {
-            const memContent = await readFile(memPath, "utf8");
-            const ts = new Date().toISOString().slice(0, 16).replace("T", " ");
-            const summary = stdout.slice(0, 120).replace(/\n/g, " ").trim();
-            const logEntry = `- ${ts} [${name}] ${summary}`;
-
-            const logMarker = "## Session Log";
-            const logIdx = memContent.indexOf(logMarker);
-            if (logIdx !== -1) {
-              const afterMarker = logIdx + logMarker.length;
-              const updated =
-                memContent.slice(0, afterMarker) + "\n" + logEntry + memContent.slice(afterMarker);
-              const lines = updated.split("\n");
-              const trimmed = lines.length > 200 ? lines.slice(0, 200).join("\n") + "\n" : updated;
-              await writeFile(memPath, trimmed, "utf8");
-            }
-          }
+          const ts = new Date().toISOString().slice(0, 16).replace("T", " ");
+          const summary = stdout.slice(0, 120).replace(/\n/g, " ").trim();
+          // Skips when the file was written since this invocation started (Claude wrote
+          // memory itself); otherwise one synchronous, atomic read-splice-write.
+          appendSessionLogEntry(memPath, `- ${ts} [${name}] ${summary}`, 200, memMtimeBefore);
         }
       } catch (e) {
         // Non-fatal
