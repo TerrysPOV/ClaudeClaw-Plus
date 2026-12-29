@@ -165,6 +165,9 @@ function eventBelongsToTelegram(event: BusEvent): boolean {
   return !CHANNEL_DRIVEN_ORIGINS.has(origin as BusOrigin);
 }
 
+/** How long `stop()` waits for the notices about messages it drops. */
+const VOICE_DROP_NOTICE_WAIT_MS = 2000;
+
 export class TelegramAdapter {
   private readonly bus: BusCore;
   private readonly api: TelegramApi;
@@ -187,7 +190,10 @@ export class TelegramAdapter {
   /** Generation counter — bumped by `stop()` to abort the long-poll loop. */
   private generation = 0;
   /** Chats with a voice message in work, and the messages waiting behind it, in arrival order. */
-  private readonly voiceQueues = new Map<number, Promise<void>>();
+  private readonly voiceQueues = new Map<
+    number,
+    { tail: Promise<void>; waiting: Set<TelegramMessage> }
+  >();
   private running = false;
   /** AbortController for the in-flight `getUpdates` call. */
   private inflightAbort: AbortController | null = null;
@@ -348,6 +354,9 @@ export class TelegramAdapter {
     if (!this.running) return;
     this.running = false;
     this.generation += 1; // signal the loop to exit on next iteration
+    // In the same tick: a transcription that ends from here on discards its message, so the queues
+    // must be read (and reported) before anything below waits.
+    const dropsReported = this.dropVoiceQueues();
     this.outbox?.stop();
 
     // Abort the long-poll so stop() returns promptly (legacy waits 30s).
@@ -396,6 +405,7 @@ export class TelegramAdapter {
       }
       this.loopPromise = null;
     }
+    await dropsReported;
   }
 
   /**
@@ -415,6 +425,8 @@ export class TelegramAdapter {
           continue;
         }
         for (const update of data.result) {
+          // Stopped mid-batch: leave the rest unacknowledged, Telegram delivers it again.
+          if (this.generation !== gen) break;
           this.nextOffset = update.update_id + 1;
           try {
             await this.dispatchUpdate(update);
@@ -453,23 +465,56 @@ export class TelegramAdapter {
 
   private enqueueBehindVoice(chatId: number, message: TelegramMessage, updateId: number): void {
     const gen = this.generation;
-    const run = (this.voiceQueues.get(chatId) ?? Promise.resolve())
+    const queue = this.voiceQueues.get(chatId) ?? { tail: Promise.resolve(), waiting: new Set() };
+    this.voiceQueues.set(chatId, queue);
+    queue.waiting.add(message);
+    const run = queue.tail
       .then(async () => {
-        if (this.generation === gen) return this.handleMessage(message, updateId);
-        this.warnDroppedByStop(message);
+        // Stopped meanwhile: `dropVoiceQueues` has already reported this message.
+        if (this.generation === gen) await this.handleMessage(message, updateId);
       })
       .catch((err) => this.logger.error("[telegram-adapter] dispatch failed", err))
       .then(() => {
-        if (this.voiceQueues.get(chatId) === run) this.voiceQueues.delete(chatId);
+        queue.waiting.delete(message);
+        if (queue.tail === run && this.voiceQueues.get(chatId) === queue) {
+          this.voiceQueues.delete(chatId);
+        }
       });
-    this.voiceQueues.set(chatId, run);
+    queue.tail = run;
   }
 
-  private warnDroppedByStop(message: TelegramMessage): void {
-    this.logger.warn(
-      `[telegram-adapter] message ${message.message_id} in chat ${message.chat.id} dropped: ` +
-        "the adapter stopped while a voice message was being transcribed",
-    );
+  /**
+   * The adapter stops with messages still waiting for a transcription. Telegram counts them as
+   * delivered and will not send them again, so say so, in the log and to the sender. Bounded: a
+   * stalled API must not hold up the shutdown.
+   */
+  private async dropVoiceQueues(): Promise<void> {
+    const notices: Promise<unknown>[] = [];
+    for (const [chatId, { waiting }] of this.voiceQueues) {
+      const dropped = [...waiting].filter((m) => isAllowedBy(this.allowlist(), m.from?.id));
+      if (dropped.length === 0) continue;
+      this.logger.warn(
+        `[telegram-adapter] chat ${chatId}: ${dropped.length} message(s) dropped, the adapter ` +
+          `stopped during a transcription (message ids ${dropped.map((m) => m.message_id).join(", ")})`,
+      );
+      notices.push(
+        this.safeSendMessage({
+          chat_id: chatId,
+          text: `Restarting: your last ${dropped.length === 1 ? "message was" : `${dropped.length} messages were`} not processed. Please send again.`,
+          message_thread_id: dropped[0]?.message_thread_id,
+        }),
+      );
+    }
+    this.voiceQueues.clear();
+    if (notices.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(notices),
+      new Promise<void>((r) => {
+        timer = setTimeout(r, VOICE_DROP_NOTICE_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
   }
 
   private async handleMessage(message: TelegramMessage, updateId: number): Promise<void> {
@@ -514,17 +559,16 @@ export class TelegramAdapter {
     // Voice/audio: download + transcribe and append the manifest to the prompt
     // text (the PTY path can't carry object metadata). Fail-soft.
     const { text, transcribed } = await this.appendVoiceManifest(agentId, message, rawText);
-    if (this.generation !== gen) {
-      this.warnDroppedByStop(message);
-      return;
-    }
+    if (this.generation !== gen) return; // reported by `dropVoiceQueues`
+    this.voiceQueues.get(chatId)?.waiting.delete(message); // from here on it is being delivered
 
     // Pending `request_human` for this (agent, chat)? Route the text-bearing
     // reply as ask_answer. Per PR #113 agent #5 finding: this path GATES
     // on `text.length > 0` — photo-only / document-only replies do NOT
     // resolve the pending ask. That's intentional (an ask needs prose) but
     // documented here so it's not a surprise. A voice reply counts once it has a
-    // transcript: a failed download or transcription leaves the ask open.
+    // transcript. Without one the ask stays open and the user is told: the agent is blocked
+    // waiting for the answer, so a prompt with the failure note would reach nobody.
     const pendingAskKey = `${agentId}:${chatId}`;
     const pendingAsk = this.pendingHumanAsks.get(pendingAskKey);
     if (pendingAsk && (rawText.length > 0 || transcribed)) {
@@ -533,6 +577,15 @@ export class TelegramAdapter {
         agent_id: pendingAsk.agent_id,
         ask_id: pendingAsk.ask_id,
         answer: text,
+      });
+      return;
+    }
+
+    if (pendingAsk && hasTranscribableAudio(message)) {
+      await this.safeSendMessage({
+        chat_id: chatId,
+        text: "I could not transcribe your voice message. Please repeat it or type your answer.",
+        message_thread_id: message.message_thread_id,
       });
       return;
     }

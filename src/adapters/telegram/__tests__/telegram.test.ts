@@ -3383,14 +3383,44 @@ describe("TelegramAdapter — voice messages are transcribed (bus path)", () => 
     expect(bus.prompts[2]!.text).toBe("same chat");
   });
 
-  it("stop() does not wait for a transcription, and its prompt is dropped with a warning", async () => {
+  it("stop() does not wait for a transcription, and reports what it drops", async () => {
     const finish = await startSlow();
     voiceApi.enqueueUpdates([voiceUpdate()]);
     await waitFor(() => finish.length === 1);
+    voiceApi.enqueueUpdates([textUpdate(100, "waiting behind it")]);
+    await new Promise((r) => setTimeout(r, 50));
     await adapter!.stop();
+    expect(logs.some((l) => l.includes("chat 100: 2 message(s) dropped"))).toBe(true);
+    expect(voiceApi.sendMessages.at(-1)?.text).toContain("your last 2 messages were not processed");
     finish[0]!("too late");
-    await waitFor(() => logs.some((l) => l.includes("message 55 in chat 100 dropped")));
+    await new Promise((r) => setTimeout(r, 50));
     expect(bus.prompts).toHaveLength(0);
+  });
+
+  it("stop() reports the queue even if the transcription ends while the loop is still busy", async () => {
+    const finish = await startSlow();
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => finish.length === 1);
+    // The loop hangs in a call for another chat.
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const send = voiceApi.sendMessage.bind(voiceApi);
+    voiceApi.sendMessage = async (p) => {
+      if (p.chat_id === 200) await held;
+      return send(p);
+    };
+    voiceApi.enqueueUpdates([textUpdate(200, "slow"), textUpdate(200, "rest of the batch")]);
+    await waitFor(() => bus.prompts.length === 1);
+    const stopping = adapter!.stop();
+    finish[0]!("just finished");
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    await stopping;
+    expect(logs.some((l) => l.includes("chat 100: 1 message(s) dropped"))).toBe(true);
+    expect(voiceApi.sendMessages.some((m) => m.text.includes("was not processed"))).toBe(true);
+    expect(bus.prompts.map((p) => p.text)).toEqual(["slow"]);
   });
 
   it("a voice reply answers a pending ask only once it has a transcript", async () => {
@@ -3408,8 +3438,8 @@ describe("TelegramAdapter — voice messages are transcribed (bus path)", () => 
 
     voiceApi.failGetFile = new Error("down");
     voiceApi.enqueueUpdates([voiceUpdate()]);
-    await waitFor(() => bus.prompts.length === 2);
-    expect(bus.prompts[1]!.text).toContain("download failed");
+    await waitFor(() => voiceApi.sendMessages.some((m) => m.text.includes("could not transcribe")));
+    expect(bus.prompts).toHaveLength(1);
     expect(bus.askAnswers).toHaveLength(0);
 
     voiceApi.failGetFile = null;
