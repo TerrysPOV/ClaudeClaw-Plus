@@ -46,6 +46,7 @@ import {
   type BusMcpConfigSynthesizer,
   releaseAgentJobMcpConfig,
   SessionManager,
+  type SessionManagerOptions,
   synthesizeAgentJobMcpConfig,
 } from "./session-manager";
 import { wireSlashCommands } from "./wiring";
@@ -269,6 +270,20 @@ export function resolveDaemonSocketPath(override?: string): string {
 }
 
 /**
+ * The daemon's `SessionManager`: the options every production manager needs, in ONE place.
+ *
+ * `start.ts` builds its own manager (to wire the bus and the ownership store) and hands it to
+ * `mountBusRuntime`, which bypasses the mount's default. An option turned on only in that default
+ * is therefore off in the daemon: `respawnOnUnexpectedExit` was, so an agent whose claude was
+ * killed or crashed stayed down until the container restarted. Both now build through here.
+ */
+export function createDaemonSessionManager(
+  options: Omit<SessionManagerOptions, "respawnOnUnexpectedExit">,
+): SessionManager {
+  return new SessionManager({ ...options, respawnOnUnexpectedExit: true });
+}
+
+/**
  * Injectable dependencies for {@link createRotateAgent}. Kept narrow so the
  * rotation orchestration is unit-testable without spawning a real PTY, reading
  * settings, or shelling out to the summarizer.
@@ -416,7 +431,7 @@ export async function mountBusRuntime(
 
   const bus: BusCore = opts.bus ?? new BusCoreImpl({ socketPath });
   const sessionManager: SessionManager =
-    opts.sessionManager ?? new SessionManager({ busSocketPath: socketPath, bus });
+    opts.sessionManager ?? createDaemonSessionManager({ busSocketPath: socketPath, bus });
 
   let busStarted = false;
   const spawned: string[] = [];
@@ -763,6 +778,8 @@ export async function mountBusRuntime(
       async stop() {
         if (stopped) return;
         stopped = true;
+        // No auto-respawn from here on: an agent that dies during teardown stays down.
+        const respawnsSettled = Promise.resolve(sessionManager.suspendAutoRespawn?.());
         // Agent-job runner: cancel in-flight jobs + clear the queue so no
         // headless claude (PTY by default) outlives the daemon, and detach the handler so
         // a late `job_request` gets a clean "not enabled" error (#296 PR 3).
@@ -800,13 +817,13 @@ export async function mountBusRuntime(
           logger.error("[bus-runtime] setSlashCommandHandler(null) failed", err);
         }
         // #636: a deferred spawn still in flight (SIGTERM during the collision-detection window or
-        // the ownership record) would register its agent after the sweep below. Let it finish
+        // the ownership record), or a respawn, would register its agent after the sweep below. Let it finish
         // first; it spawns no further agent once `stopped` is set. Bounded so a slow spawn cannot
         // push the shutdown past the stop commands' SIGKILL deadline.
-        if (inFlightBatches.size > 0) {
+        {
           let timer: ReturnType<typeof setTimeout> | undefined;
           const finished = await Promise.race([
-            Promise.allSettled([...inFlightBatches]).then(() => true),
+            Promise.allSettled([respawnsSettled, ...inFlightBatches]).then(() => true),
             new Promise<boolean>((resolve) => {
               timer = setTimeout(() => resolve(false), IN_FLIGHT_SPAWN_WAIT_MS);
             }),
@@ -814,7 +831,7 @@ export async function mountBusRuntime(
           clearTimeout(timer);
           if (!finished) {
             logger.warn(
-              `[bus-runtime] stop(): a deferred agent spawn is still in flight after ${IN_FLIGHT_SPAWN_WAIT_MS} ms — not waiting for it`,
+              `[bus-runtime] stop(): an agent spawn is still in flight after ${IN_FLIGHT_SPAWN_WAIT_MS} ms — not waiting for it`,
             );
           }
         }
