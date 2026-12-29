@@ -166,7 +166,10 @@ export interface TelegramApi {
    * fakes without it keep the metadata-only behaviour for voice/audio.
    * `signal` bounds the call: an aborted signal rejects it.
    */
-  getFile?(params: { file_id: string }, signal?: AbortSignal): Promise<{
+  getFile?(
+    params: { file_id: string },
+    signal?: AbortSignal,
+  ): Promise<{
     ok: boolean;
     result?: { file_id: string; file_path?: string; file_size?: number };
   }>;
