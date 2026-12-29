@@ -23,6 +23,31 @@ function getWhisperModel(): string {
   }
 }
 
+function getWhisperLanguage(): string | undefined {
+  try {
+    return getSettings().telegram.whisperLanguage?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Argument vector for a whisper-cli run. `language` (e.g. "de" or "auto") is
+ * passed as `-l <lang>`; unset keeps whisper.cpp's own default ("en").
+ * Exported for tests.
+ */
+export function buildWhisperArgs(
+  binaryPath: string,
+  modelPath: string,
+  wavPath: string,
+  language?: string,
+): string[] {
+  const args = [binaryPath, "-m", modelPath, "-f", wavPath, "--no-timestamps"];
+  const lang = language?.trim();
+  if (lang) args.push("-l", lang);
+  return args;
+}
+
 function getModelUrl(model: string): string {
   return `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${model}.bin`;
 }
@@ -532,19 +557,33 @@ function ensureOggDeps(): void {
 }
 
 /**
- * Run a command off the event loop. stdout and stderr are drained concurrently
- * with the wait for exit, so a full pipe cannot deadlock the child.
+ * Longest a decode, a whisper run or an STT request may take. Generous, since a long recording on
+ * a slow CPU is legitimate: it is there so that a hung one cannot block `transcribeQueue` for good.
  */
-async function spawnCaptured(
+const TRANSCRIBE_TIMEOUT_MS = 15 * 60_000;
+
+/**
+ * Run a command off the event loop. stdout and stderr are drained concurrently
+ * with the wait for exit, so a full pipe cannot deadlock the child. A command
+ * still running after `timeoutMs` is killed, and the call throws.
+ */
+export async function spawnCaptured(
   cmd: string[],
   env?: Record<string, string | undefined>,
+  timeoutMs = TRANSCRIBE_TIMEOUT_MS,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, timeoutMs);
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
-  ]);
+  ]).finally(() => clearTimeout(timer));
+  if (timedOut) throw new Error(`${basename(cmd[0] ?? "")} killed after ${timeoutMs / 1000}s`);
   return { exitCode, stdout, stderr };
 }
 
@@ -565,14 +604,14 @@ async function decodeOggOpusToWavViaNode(
   ensureOggDeps();
   log(`voice decode: running node converter`);
   const result = await spawnCaptured(["node", OGG_MJS_CONVERTER, inputPath, wavPath]).catch(
-    () => null,
+    (err: unknown) => ({ exitCode: null, stdout: "", stderr: String(err) }),
   );
 
-  if (result?.exitCode !== 0) {
-    const stderr = result?.stderr.trim() || "";
-    const stdout = result?.stdout.trim() || "";
+  if (result.exitCode !== 0) {
+    const stderr = result.stderr.trim();
+    const stdout = result.stdout.trim();
     throw new Error(
-      `node decode failed (exit ${result?.exitCode ?? "unknown"})${stderr ? `: ${stderr}` : stdout ? `: ${stdout}` : ""}`,
+      `node decode failed (exit ${result.exitCode ?? "unknown"})${stderr ? `: ${stderr}` : stdout ? `: ${stdout}` : ""}`,
     );
   }
 
@@ -637,7 +676,11 @@ async function transcribeViaApi(
   form.append("file", new Blob([audioBytes], { type: mimeType }), `audio.${ext}`);
   form.append("model", apiModel);
 
-  const response = await fetch(url, { method: "POST", body: form });
+  const response = await fetch(url, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
+  });
   if (!response.ok) {
     const body = await response.text().catch(() => "");
     throw new Error(`STT API error (${response.status}): ${body}`);
@@ -680,10 +723,12 @@ async function transcribeLocal(inputPath: string, log: WhisperDebugLog): Promise
 
   const binaryPath = getWhisperBinaryPath();
   const modelPath = getModelPath();
+  const language = getWhisperLanguage();
+  log(`voice transcribe: language=${language ?? "(whisper default)"}`);
 
   const runTranscription = async () => {
     const proc = await spawnCaptured(
-      [binaryPath, "-m", modelPath, "-f", wavPath, "--no-timestamps"],
+      buildWhisperArgs(binaryPath, modelPath, wavPath, language),
       withLibraryPath(process.env),
     );
 
