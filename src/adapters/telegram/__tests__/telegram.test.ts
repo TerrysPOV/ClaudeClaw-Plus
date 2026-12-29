@@ -3349,4 +3349,72 @@ describe("TelegramAdapter — voice messages are transcribed (bus path)", () => 
     expect(text).not.toContain(TOKEN);
     for (const l of logs) expect(l).not.toContain(TOKEN);
   });
+
+  /** An adapter whose transcriptions wait until the test finishes them. Chat 200 is another agent's. */
+  async function startSlow() {
+    const finish: Array<(transcript: string) => void> = [];
+    api = voiceApi;
+    adapter = await startAdapter({
+      token: TOKEN,
+      attachments: cfg(),
+      fetchFn: fakeFetch,
+      transcribe: () => new Promise<string>((r) => finish.push(r)),
+      routing: { chats: { "100": "triage", "200": "other" } },
+      logger: capture,
+    });
+    return finish;
+  }
+
+  const textUpdate = (chatId: number, text: string) => ({
+    message: { message_id: 56, from: { id: 42 }, chat: { id: chatId, type: "private" }, text },
+  });
+
+  it("a running transcription holds up its own chat only, and keeps the order there", async () => {
+    const finish = await startSlow();
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => finish.length === 1);
+    voiceApi.enqueueUpdates([textUpdate(100, "same chat"), textUpdate(200, "other chat")]);
+    await waitFor(() => bus.prompts.length > 0);
+    expect(bus.prompts.map((p) => p.text)).toEqual(["other chat"]);
+
+    finish[0]!("spoken");
+    await waitFor(() => bus.prompts.length === 3);
+    expect(bus.prompts[1]!.text).toContain('Transcript: "spoken"');
+    expect(bus.prompts[2]!.text).toBe("same chat");
+  });
+
+  it("stop() does not wait for a transcription, and its prompt is dropped with a warning", async () => {
+    const finish = await startSlow();
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => finish.length === 1);
+    await adapter!.stop();
+    finish[0]!("too late");
+    await waitFor(() => logs.some((l) => l.includes("message 55 in chat 100 dropped")));
+    expect(bus.prompts).toHaveLength(0);
+  });
+
+  it("a voice reply answers a pending ask only once it has a transcript", async () => {
+    adapter = await startVoice();
+    voiceApi.enqueueUpdates([textUpdate(100, "ping")]);
+    await waitFor(() => bus.prompts.length === 1);
+    bus.emit({
+      ts: Date.now(),
+      agent_id: "triage",
+      session_id: "s1",
+      topic: "system.request_human",
+      payload: { ask_id: "ask-v", question: "Which room?" },
+    });
+    await waitFor(() => voiceApi.sendMessages.some((m) => m.text.includes("Which room?")));
+
+    voiceApi.failGetFile = new Error("down");
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.prompts.length === 2);
+    expect(bus.prompts[1]!.text).toContain("download failed");
+    expect(bus.askAnswers).toHaveLength(0);
+
+    voiceApi.failGetFile = null;
+    voiceApi.enqueueUpdates([voiceUpdate()]);
+    await waitFor(() => bus.askAnswers.length === 1);
+    expect(bus.askAnswers[0]!.answer).toContain("mach bitte das Licht aus");
+  });
 });

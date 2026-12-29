@@ -59,18 +59,19 @@ function extensionOf(filePath: string | undefined, fallback: string): string {
 
 /**
  * Download + transcribe the message's voice/audio and return a manifest block
- * for the prompt text. Returns "" when the pipeline is disabled, the message
+ * for the prompt text, and whether it holds a transcript. The block is "" when the pipeline is disabled, the message
  * has no voice/audio, or the API client can't resolve files (`getFile`
  * missing). Never throws for a single bad file: failures become manifest notes.
  */
 export async function processTelegramVoice(
   message: TelegramMessage,
   deps: TelegramVoiceDeps,
-): Promise<string> {
+): Promise<{ manifest: string; transcribed: boolean }> {
   const { api, token, cfg, agentId } = deps;
+  const nothing = { manifest: "", transcribed: false };
   const log = (m: string) => deps.log(redactToken(m, token));
-  if (!cfg.enabled || !hasTranscribableAudio(message)) return "";
-  if (typeof api.getFile !== "function") return "";
+  if (!cfg.enabled || !hasTranscribableAudio(message)) return nothing;
+  if (typeof api.getFile !== "function") return nothing;
 
   const sources: Array<{ file_id: string; size?: number; mime?: string; name: string }> = [];
   if (message.voice) {
@@ -169,5 +170,8 @@ export async function processTelegramVoice(
   const all = [...failed, ...processed].map((p) =>
     p.note ? { ...p, note: redactToken(p.note, token) } : p,
   );
-  return redactToken(buildAttachmentManifest(all), token);
+  return {
+    manifest: redactToken(buildAttachmentManifest(all), token),
+    transcribed: all.some((p) => Boolean(p.transcript)),
+  };
 }

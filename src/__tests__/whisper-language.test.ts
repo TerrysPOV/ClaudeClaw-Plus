@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _setSettingsFileForTests, reloadSettings } from "../config";
-import { buildWhisperArgs } from "../whisper";
+import { buildWhisperArgs, spawnCaptured } from "../whisper";
 
 /**
  * `telegram.whisperLanguage`: without `-l`, whisper.cpp assumes English and a
@@ -33,6 +33,21 @@ describe("buildWhisperArgs", () => {
   it("passes auto through and ignores a blank value", () => {
     expect(buildWhisperArgs("b", "m", "w", "auto").slice(-2)).toEqual(["-l", "auto"]);
     expect(buildWhisperArgs("b", "m", "w", "   ")).not.toContain("-l");
+  });
+});
+
+describe("spawnCaptured", () => {
+  it("kills a command that hangs and says so", async () => {
+    const started = Date.now();
+    await expect(spawnCaptured(["sleep", "30"], undefined, 200)).rejects.toThrow(
+      "sleep killed after 0.2s",
+    );
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  it("returns the output of one that finishes in time", async () => {
+    const res = await spawnCaptured(["echo", "hi"], undefined, 5000);
+    expect(res).toEqual({ exitCode: 0, stdout: "hi\n", stderr: "" });
   });
 });
 

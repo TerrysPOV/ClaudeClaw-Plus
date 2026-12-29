@@ -186,6 +186,8 @@ export class TelegramAdapter {
   private nextOffset = 0;
   /** Generation counter — bumped by `stop()` to abort the long-poll loop. */
   private generation = 0;
+  /** Chats with a voice message in work, and the messages waiting behind it, in arrival order. */
+  private readonly voiceQueues = new Map<number, Promise<void>>();
   private running = false;
   /** AbortController for the in-flight `getUpdates` call. */
   private inflightAbort: AbortController | null = null;
@@ -435,14 +437,43 @@ export class TelegramAdapter {
   private async dispatchUpdate(update: TelegramUpdate): Promise<void> {
     const message = update.message ?? update.edited_message;
     if (message) {
-      await this.handleMessage(message, update.update_id);
+      // A transcription can take minutes. It runs outside the poll loop, so other chats and
+      // permission buttons keep working; later messages of the SAME chat wait to stay in order.
+      const chatId = message.chat.id;
+      if (hasTranscribableAudio(message) || this.voiceQueues.has(chatId)) {
+        this.enqueueBehindVoice(chatId, message, update.update_id);
+      } else {
+        await this.handleMessage(message, update.update_id);
+      }
     }
     if (update.callback_query) {
       await this.handleCallbackQuery(update.callback_query);
     }
   }
 
+  private enqueueBehindVoice(chatId: number, message: TelegramMessage, updateId: number): void {
+    const gen = this.generation;
+    const run = (this.voiceQueues.get(chatId) ?? Promise.resolve())
+      .then(async () => {
+        if (this.generation === gen) return this.handleMessage(message, updateId);
+        this.warnDroppedByStop(message);
+      })
+      .catch((err) => this.logger.error("[telegram-adapter] dispatch failed", err))
+      .then(() => {
+        if (this.voiceQueues.get(chatId) === run) this.voiceQueues.delete(chatId);
+      });
+    this.voiceQueues.set(chatId, run);
+  }
+
+  private warnDroppedByStop(message: TelegramMessage): void {
+    this.logger.warn(
+      `[telegram-adapter] message ${message.message_id} in chat ${message.chat.id} dropped: ` +
+        "the adapter stopped while a voice message was being transcribed",
+    );
+  }
+
   private async handleMessage(message: TelegramMessage, updateId: number): Promise<void> {
+    const gen = this.generation;
     const chatId = message.chat.id;
     const userId = message.from?.id;
 
@@ -482,16 +513,21 @@ export class TelegramAdapter {
     const metadata = buildPromptMetadata(message);
     // Voice/audio: download + transcribe and append the manifest to the prompt
     // text (the PTY path can't carry object metadata). Fail-soft.
-    const text = await this.appendVoiceManifest(agentId, message, rawText);
+    const { text, transcribed } = await this.appendVoiceManifest(agentId, message, rawText);
+    if (this.generation !== gen) {
+      this.warnDroppedByStop(message);
+      return;
+    }
 
     // Pending `request_human` for this (agent, chat)? Route the text-bearing
     // reply as ask_answer. Per PR #113 agent #5 finding: this path GATES
     // on `text.length > 0` — photo-only / document-only replies do NOT
     // resolve the pending ask. That's intentional (an ask needs prose) but
-    // documented here so it's not a surprise.
+    // documented here so it's not a surprise. A voice reply counts once it has a
+    // transcript: a failed download or transcription leaves the ask open.
     const pendingAskKey = `${agentId}:${chatId}`;
     const pendingAsk = this.pendingHumanAsks.get(pendingAskKey);
-    if (pendingAsk && text.length > 0) {
+    if (pendingAsk && (rawText.length > 0 || transcribed)) {
       this.pendingHumanAsks.delete(pendingAskKey);
       this.bus.ingestAskAnswer({
         agent_id: pendingAsk.agent_id,
@@ -1137,14 +1173,16 @@ export class TelegramAdapter {
    * Append the voice/audio manifest (with transcript) to `text`. Returns
    * `text` unchanged when there is nothing to transcribe or the pipeline is
    * off; on a pipeline crash appends a notice so the upload isn't silently lost.
+   * `transcribed` is true when the text now holds what the user said.
    */
   private async appendVoiceManifest(
     agentId: string,
     message: TelegramMessage,
     text: string,
-  ): Promise<string> {
+  ): Promise<{ text: string; transcribed: boolean }> {
+    const unchanged = { text, transcribed: false };
     // No `getFile` on the client (test fakes): keep the metadata-only behaviour.
-    if (!hasTranscribableAudio(message) || typeof this.api.getFile !== "function") return text;
+    if (!hasTranscribableAudio(message) || typeof this.api.getFile !== "function") return unchanged;
     const withBlock = (block: string) => (text ? `${text}\n\n${block}` : block);
     try {
       let cfg = this.attachmentsCfg;
@@ -1152,10 +1190,10 @@ export class TelegramAdapter {
         try {
           cfg = getSettings().attachments;
         } catch {
-          return text;
+          return unchanged;
         }
       }
-      if (!cfg?.enabled) return text;
+      if (!cfg?.enabled) return unchanged;
       // Transcription can take a while — show activity before the spinner exists.
       try {
         void this.api
@@ -1164,7 +1202,7 @@ export class TelegramAdapter {
       } catch {
         /* client without sendChatAction */
       }
-      const manifest = await processTelegramVoice(message, {
+      const { manifest, transcribed } = await processTelegramVoice(message, {
         api: this.api,
         token: this.token,
         cfg,
@@ -1173,13 +1211,16 @@ export class TelegramAdapter {
         transcribe: this.transcribeFn,
         log: (m) => this.logger.warn(m),
       });
-      return manifest ? withBlock(manifest) : text;
+      return manifest ? { text: withBlock(manifest), transcribed } : unchanged;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.error(
         `[telegram-adapter] voice pipeline failed: ${redactToken(msg, this.token)}`,
       );
-      return withBlock("[Attachments: voice message could not be processed — pipeline error]");
+      return {
+        text: withBlock("[Attachments: voice message could not be processed — pipeline error]"),
+        transcribed: false,
+      };
     }
   }
 
