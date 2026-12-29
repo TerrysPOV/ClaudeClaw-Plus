@@ -1279,9 +1279,14 @@ describe("respawn after an exit outside stop()", () => {
     const agent = mkAgent({ id: "crashy" });
     await mgr.spawnAgent(agent, "discord");
     // 1 spawn + 3 respawns (the cap), then the budget refuses the 4th.
-    await waitFor(() => errored.some((l) => l.includes("agent=crashy") && l.includes("SUSPENDED")), 15000);
+    await waitFor(
+      () => errored.some((l) => l.includes("agent=crashy") && l.includes("SUSPENDED")),
+      15000,
+    );
     expect(starts(marker)).toBe(4);
-    expect(warned.filter((l) => l.includes("agent=crashy") && l.includes("respawning"))).toHaveLength(3);
+    expect(
+      warned.filter((l) => l.includes("agent=crashy") && l.includes("respawning")),
+    ).toHaveLength(3);
     await new Promise((r) => setTimeout(r, 600));
     expect(starts(marker)).toBe(4);
     expect(mgr.getAgent(agent.id)).toBeUndefined();
